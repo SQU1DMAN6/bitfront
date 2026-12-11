@@ -3,6 +3,8 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec2 uv;
 layout(location=3) in vec3 tint;
+layout(location=4) in vec4 tangent;
+out vec4 surface_tangent;
 uniform mat4 model, view_projection, light_projection;
 uniform int material;
 out vec3 world, surface_normal, vertex_tint, local, light_clip;
@@ -12,11 +14,14 @@ void main()
     if (material == -1) {
         vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
         local = vec3(corner * 2.0 - 1.0, 0);
-        gl_Position = vec4(local.xy, 0.9999, 1.0);
+        gl_Position = vec4(local.xy, 1.0, 1.0);
         return;
     }
     world = (model * vec4(position,1.0)).xyz;
     surface_normal = transpose(inverse(mat3(model))) * normal;
+    mat3 transform = mat3(model);
+    surface_tangent = vec4(transform * tangent.xyz,
+                           tangent.w * sign(determinant(transform)));
     texture_uv = uv;
     vertex_tint = tint;
     local = position;

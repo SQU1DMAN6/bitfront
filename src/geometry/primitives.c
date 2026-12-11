@@ -70,7 +70,11 @@ static Vertex vertex (
     Vec3 p, Vec3 n, float u, float v, Vec3 tint
 )
 {
-    return (Vertex){p, n, u, v, tint};
+    return (Vertex){.position = p,
+                    .normal = n,
+                    .u = u,
+                    .v = v,
+                    .tint = tint};
 }
 
 static void quad (

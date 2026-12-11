@@ -10,7 +10,10 @@ typedef struct
 {
     Vec3 position, normal;
     float u, v;
-    Vec3 tint;
+    Vec3 tint; /* All-zero mesh tint selects uncoloured
+                  vertices. */
+    Vec3 tangent;
+    float handedness;
 } Vertex;
 
 typedef struct
@@ -27,8 +30,19 @@ typedef enum
     MESH_PLANE,
     MESH_BAG,
     MESH_TERRAIN,
+    MESH_WORN_BOX,
+    MESH_SACK,
+    MESH_SACK_SLACK,
+    MESH_GRASS,
     MESH_COUNT
 } MeshKind;
+
+/* The grass index buffer is ordered in complete, spatially
+ * distributed blades for screen-space detail selection. */
+enum
+{
+    GRASS_BLADES = 24
+};
 
 /* Meshes own their arrays. Imported indices reference the
  * copied vertices. */
@@ -40,6 +54,7 @@ bool mesh_copy (Mesh *mesh,
                 size_t vertex_count,
                 const uint32_t *indices,
                 size_t index_count);
+bool mesh_tangents (const Mesh *mesh, Vertex *vertices);
 void mesh_destroy (Mesh *mesh);
 bool mesh_cube (Mesh *mesh, Vec3 size);
 bool mesh_prism (Mesh *mesh);

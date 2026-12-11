@@ -417,6 +417,62 @@ static bool path_clear (
            brace_samples >= MIN_BRACE_SAMPLES;
 }
 
+static VaultResult vault_step (Player *p,
+                               const CollisionWorld *world,
+                               MoveConfig config,
+                               MoveInput input,
+                               float dt,
+                               bool trial);
+
+static bool reachable (
+    const Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    const VaultPlan *plan
+)
+{
+    Player trial = *p;
+    trial.vaulting = true;
+    trial.traversal = *plan;
+    trial.grounded = plan->launch_distance > .001f;
+    MoveInput intent = {
+        .yaw =
+            atan2f(plan->direction.x, -plan->direction.z),
+        .forward = plan->entry_speed > 1 ? 1 : 0};
+    const float dt = 1.f / 120;
+    /* Simulate the actual torque limits and collision
+     * sweeps. The copy owns its motors and contacts; no
+     * trial state escapes into play. */
+    player_update_rig(&trial, world, config, intent, dt);
+    for (int tick = 0; tick < 220; tick++)
+    {
+        VaultResult result = vault_step(
+            &trial, world, config, intent, dt, true
+        );
+        if (result != VAULT_ACTIVE)
+        {
+            Vec3 shift = vsub(trial.feet, plan->start);
+            bool on_top =
+                trial.feet.y >= plan->crown - .12f;
+            bool crossed =
+                vdot(shift, plan->direction) >=
+                plan->far_edge - config.radius * .25f;
+            return result == VAULT_LANDED &&
+                   (on_top || crossed) &&
+                   !collision_body(
+                       world,
+                       trial.feet,
+                       config.radius,
+                       config.stance[p->posture].height
+                   );
+        }
+        player_update_rig(
+            &trial, world, config, intent, dt
+        );
+    }
+    return false;
+}
+
 static bool candidate (
     Player *p,
     const CollisionWorld *world,
@@ -429,6 +485,10 @@ static bool candidate (
     bool running
 )
 {
+    if (p->infeasible || p->approach_time > 0)
+    {
+        return false;
+    }
     float upper = raised ? config.vault_height + .015f
                          : config.step_up;
     if (!player_support(world,
@@ -437,7 +497,7 @@ static bool candidate (
                         .66f,
                         config.radius,
                         &target.y) ||
-        (raised && target.y < crown - .10f) ||
+        (raised && fabsf(target.y - crown) > .10f) ||
         collision_body(world,
                        target,
                        config.radius,
@@ -455,7 +515,6 @@ static bool candidate (
     }
     VaultPlan plan = {.start = p->feet,
                       .landing = target,
-                      .safe_ground = p->feet,
                       .travel = distance,
                       .direction =
                           vscale(flat, 1 / distance),
@@ -484,9 +543,17 @@ static bool candidate (
                   plan.entry_speed > 2.65f;
     float limit = hurdle ? config.vault_hurdle_height
                          : config.vault_step_height;
-    plan.style = rise > limit || raised
-                     ? VAULT_SUPPORTED
-                     : (hurdle ? VAULT_HURDLE : VAULT_STEP);
+    if (raised)
+    {
+        plan.style =
+            rise > .48f ? VAULT_SUPPORTED : VAULT_STEP;
+    }
+    else
+    {
+        plan.style = rise > limit ? VAULT_SUPPORTED
+                                  : (hurdle ? VAULT_HURDLE
+                                            : VAULT_STEP);
+    }
     plan.launched = plan.style != VAULT_SUPPORTED;
     plan.launch_distance =
         plan.style == VAULT_SUPPORTED
@@ -567,6 +634,36 @@ static bool candidate (
     {
         return false;
     }
+    /* Reach must be available at take-off. Slow approaches
+     * used to become a low-speed flight from the detection
+     * radius. */
+    if (plan.style == VAULT_SUPPORTED &&
+        plan.launch_distance >
+            .14f + .075f * plan.entry_speed)
+    {
+        if (p->approach_time <= 0)
+        {
+            bf_log("vault",
+                   "Approach needed gap=%.3f speed=%.3f "
+                   "owner=locomotion",
+                   near,
+                   plan.entry_speed);
+        }
+        p->approach_point = p->feet;
+        p->approach_direction = plan.direction;
+        p->approach_time = .8f;
+        return false;
+    }
+    if (plan.style == VAULT_SUPPORTED &&
+        !reachable(p, world, config, &plan))
+    {
+        /* A failed trial for this approach also rules out
+         * the many centimetre-spaced variants of the same
+         * landing below. */
+        p->infeasible = true;
+        return false;
+    }
+    p->approach_time = 0;
     p->traversal = plan;
     p->vaulting = true;
     p->grounded = plan.style == VAULT_SUPPORTED &&
@@ -594,6 +691,76 @@ static bool candidate (
                ? "none"
                : (plan.hand_side == 0 ? "left" : "right"));
     return true;
+}
+
+/* A broad tread is a destination in its own right. Sample
+ * the near tread before tall props or the rear edge of the
+ * platform. */
+bool vault_step_onto (
+    Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    Vec3 direction,
+    bool automatic
+)
+{
+    float reach = config.radius + (automatic ? .08f : .43f);
+    RayHit face;
+    if (!collision_ray(
+            world,
+            vadd(p->feet, V3(0, config.step_up + .05f, 0)),
+            direction,
+            reach,
+            &face
+        ) ||
+        -vdot(face.normal, direction) < .50f)
+    {
+        return false;
+    }
+    Vec3 inward =
+        vnormal(V3(-face.normal.x, 0, -face.normal.z));
+    Vec3 base = V3(face.point.x, p->feet.y, face.point.z);
+    Vec3 target =
+        vadd(base, vscale(inward, config.radius + .16f));
+    Vec3 right = V3(-inward.z, 0, inward.x);
+    float top = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        Vec3 probe =
+            i == 3 ? vadd(target, vscale(inward, .64f))
+                   : vadd(target,
+                          vscale(right,
+                                 (i - 1) * config.radius));
+        RayHit tread;
+        probe.y = p->feet.y + .50f;
+        if (!collision_ground(
+                world, probe, .50f - config.step_up, &tread
+            ) ||
+            tread.object != face.object ||
+            tread.normal.y < .88f ||
+            (i && fabsf(tread.point.y - top) > .065f))
+        {
+            return false;
+        }
+        top = tread.point.y;
+    }
+    if (top - p->feet.y > (automatic ? .36f : .48f))
+    {
+        return false;
+    }
+    p->infeasible = false;
+    Vec3 travel = vsub(target, p->feet);
+    target.y = p->feet.y;
+    return candidate(p,
+                     world,
+                     config,
+                     target,
+                     top,
+                     fmaxf(0,
+                           face.distance - config.radius),
+                     vlength(travel) + .64f,
+                     true,
+                     false);
 }
 
 static bool vault_face (
@@ -701,6 +868,11 @@ static bool vault_try_direction (
                         return true;
                     }
                 }
+                /* A broad platform has no single-stride
+                 * far-side crossing. A blocked tread ends
+                 * this direction. */
+                *found_obstacle = true;
+                return false;
             }
             float runout = clampf(
                 vlength(p->velocity) * .115f, 0, .54f
@@ -781,6 +953,12 @@ bool vault_begin (
     bool running
 )
 {
+    p->infeasible = false;
+    p->approach_time = 0;
+    if (vault_step_onto(p, world, config, front, false))
+    {
+        return true;
+    }
     const float increment = BF_PI / 8;
     Vec3 forward = vnormal(V3(front.x, 0, front.z));
     bool obstacle_seen = false, too_high = false;
@@ -836,6 +1014,18 @@ bool vault_begin (
             obstacle_seen |= obstacle;
             too_high |= high;
         }
+    }
+    if (p->infeasible)
+    {
+        p->approach_time = 0;
+        bf_log("vault",
+               "Rejected: rig cannot establish clear "
+               "support along this approach");
+        return false;
+    }
+    if (p->approach_time > 0)
+    {
+        return false;
     }
     if (too_high)
     {
@@ -964,43 +1154,13 @@ static float vault_sweep (
     return fraction;
 }
 
-/* Ordinary collision can resume as soon as the standing
- * envelope is clear. Until then, back out along the entry
- * side at a bounded rate, keeping the physical rig alive.
- */
-bool vault_withdraw (
-    Player *p,
-    const CollisionWorld *world,
-    MoveConfig config,
-    float dt
-)
-{
-    float height = config.stance[UPRIGHT].height;
-    if (!collision_body(
-            world, p->feet, config.radius, height
-        ))
-    {
-        p->vault_withdrawal = false;
-        return false;
-    }
-    Vec3 offset = vsub(p->traversal.safe_ground, p->feet);
-    float distance = vlength(offset);
-    if (distance > 1e-5f)
-    {
-        Vec3 delta =
-            vscale(offset, fminf(1, 1.9f * dt / distance));
-        p->velocity = vscale(delta, 1 / dt);
-        p->feet = vadd(p->feet, delta);
-    }
-    return true;
-}
-
-VaultResult vault_advance (
+static VaultResult vault_step (
     Player *p,
     const CollisionWorld *world,
     MoveConfig config,
     MoveInput input,
-    float dt
+    float dt,
+    bool trial
 )
 {
     VaultPlan *plan = &p->traversal;
@@ -1027,9 +1187,8 @@ VaultResult vault_advance (
         along < plan->far_edge - .035f && !plan->raised;
     bool palm = supported && p->rig.hand_contact;
 
-    float target = plan->entry_speed > .12f
-                       ? plan->entry_speed
-                       : (supported ? 2.42f : 2.12f);
+    float target =
+        fmaxf(plan->entry_speed, supported ? 2.42f : 2.12f);
     float clearance = plan->start.y + plan->lift;
     if (plan->raised)
     {
@@ -1041,6 +1200,12 @@ VaultResult vault_advance (
         p->feet.y < clearance - .155f)
     {
         target = fminf(target, palm ? 1.8f : .13f);
+    }
+    bool step_up =
+        plan->raised && plan->style == VAULT_STEP;
+    if (step_up && p->feet.y < plan->landing.y - .012f)
+    {
+        target = 0;
     }
     bool continue_forward =
         input.forward > .1f && plan->entry_speed > .12f;
@@ -1099,6 +1264,10 @@ VaultResult vault_advance (
             mixf(plan->start.y,
                  plan->landing.y,
                  clampf(along / plan->travel, 0, 1));
+        if (step_up)
+        {
+            surface = plan->landing.y + .034f;
+        }
         bool planted = p->rig.foot[0].touching ||
                        p->rig.foot[1].touching;
         up += config.gravity +
@@ -1142,9 +1311,21 @@ VaultResult vault_advance (
     float fraction = vault_sweep(p, world, delta);
     if (fraction < 1)
     {
-        delta = vscale(delta, fraction);
-        p->velocity = vscale(p->velocity, fraction);
-        blocked = true;
+        Vec3 slide = V3(delta.x, 0, delta.z);
+        slide = vscale(slide, vault_sweep(p, world, slide));
+        Vec3 advance = vscale(delta, fraction);
+        if (delta.y < 0 &&
+            vdot(slide, direction) >
+                vdot(advance, direction) + .0001f)
+        {
+            /* A torso supported on the rim can slide across
+             * it even when the combined downward and
+             * forward sweep stops. */
+            advance = slide;
+        }
+        delta = advance;
+        p->velocity = vscale(delta, 1 / dt);
+        blocked = vdot(advance, direction) < .002f;
     }
     p->blocked = blocked;
     plan->stalled =
@@ -1162,45 +1343,40 @@ VaultResult vault_advance (
         /* Sweep the foot reference down to this tick's
          * position. The planned landing height may be
          * lower than the ground under a short approach. */
-        Vec3 probe = V3(next.x, p->feet.y + .038f, next.z);
+        float floor;
+        float upper = p->feet.y - next.y + .038f;
         float gap = near_landing ? .030f : .012f;
+        /* The same disc used to plan a raised landing must
+         * receive it. Far-side vaults keep tucked feet
+         * clear of the crown. */
         RayHit hit;
-        if (collision_ground(
-                world, probe, probe.y - next.y + gap, &hit
-            ))
+        if ((plan->raised || near_landing) &&
+            player_support(world,
+                           next,
+                           upper,
+                           gap,
+                           config.radius,
+                           &floor))
+        {
+            next.y = floor;
+            floor_found = true;
+        }
+        else if (collision_ground(world,
+                                  vadd(next,
+                                       V3(0, upper, 0)),
+                                  upper + gap,
+                                  &hit))
         {
             next.y = hit.point.y;
             floor_found = true;
-            clear_support = !collision_body(
-                world,
-                next,
-                config.radius,
-                config.stance[p->posture].height
-            );
         }
-    }
-    if (clear_support)
-    {
-        plan->safe_ground = next;
-    }
-    else if (along < plan->near_edge && !floor_found)
-    {
-        Vec3 support = next;
-        if (player_support(world,
-                           support,
-                           .038f,
-                           plan->lift + .16f,
-                           config.radius,
-                           &support.y) &&
-            !collision_body(
-                world,
-                support,
-                config.radius,
-                config.stance[p->posture].height
-            ))
-        {
-            plan->safe_ground = support;
-        }
+        clear_support = floor_found &&
+                        !collision_body(
+                            world,
+                            next,
+                            config.radius,
+                            config.stance[p->posture].height
+                        );
     }
     float impact = floor_found ? -p->velocity.y : 0;
     if (floor_found)
@@ -1234,20 +1410,41 @@ VaultResult vault_advance (
     }
     plan->phase =
         fmaxf(plan->phase, clampf(physical_phase, 0, 1));
-    if (clear_support &&
+    bool on_top = (!step_up || remaining < .075f) &&
+                  clear_support &&
+                  next.y >= plan->crown - .12f &&
+                  progress_now > plan->near_edge &&
+                  plan->phase > .56f;
+    bool at_exit =
+        clear_support &&
         progress_now >= plan->travel - .050f &&
-        plan->phase > .68f)
+        (!plan->raised ||
+         next.y >= plan->landing.y - .12f ||
+         progress_now > plan->travel + config.radius);
+    if (on_top || (at_exit && plan->phase > .68f))
     {
         p->vaulting = false;
         p->grounded = true;
         p->impact = impact;
         p->landing_time = .13f;
-        bf_log("vault",
-               "Landing transport speed=%.3f impact=%.3f "
-               "duration=%.3f",
-               hypotf(p->velocity.x, p->velocity.z),
-               impact,
-               plan->elapsed);
+        if (!trial)
+        {
+            bf_log(
+                "vault",
+                "Landing transport speed=%.3f impact=%.3f "
+                "duration=%.3f",
+                hypotf(p->velocity.x, p->velocity.z),
+                impact,
+                plan->elapsed
+            );
+            bf_log("vault",
+                   "Landing=%s progress=%.3f "
+                   "remaining=%.3f owner=locomotion",
+                   on_top ? "obstacle-top" : "far-side",
+                   progress_now / plan->travel,
+                   plan->travel - progress_now);
+        }
+        p->traversal = (VaultPlan){0};
         return VAULT_LANDED;
     }
     if (plan->stalled > .25f ||
@@ -1257,25 +1454,66 @@ VaultResult vault_advance (
              plan->duration + .52f) ||
         next.y < plan->start.y - .95f)
     {
-        bf_log("vault",
-               "Traversal lost support progress=%.3f "
-               "contact_time=%.3f",
-               progress_now,
-               plan->stalled);
-        p->vault_withdrawal =
-            collision_body(world,
-                           p->feet,
-                           config.radius,
-                           config.stance[UPRIGHT].height);
-        p->grounded = clear_support;
-        p->impact = impact;
-        p->velocity.x *= .25f;
-        p->velocity.z *= .25f;
-        bf_log("vault",
-               "Cancelled traversal, retreat=%d",
-               p->vault_withdrawal);
+        const RigBody *hip = &p->rig.body[PELVIS];
+        float upright =
+            quat_rotate(hip->orientation, V3(0, 1, 0)).y;
+        bool balanced =
+            upright > .65f &&
+            vlength(hip->angular_velocity) < 4 &&
+            fabsf(p->velocity.y) < .4f;
+        if (!trial)
+        {
+            bf_log("vault",
+                   "Traversal lost support progress=%.3f "
+                   "remaining=%.3f pelvis_y=%.3f "
+                   "chest_y=%.3f feet=%d palm=%d "
+                   "upright=%.2f speed_y=%.2f angular=%.2f",
+                   progress_now / plan->travel,
+                   plan->travel - progress_now,
+                   hip->position.y,
+                   p->rig.body[UPPER_TORSO].position.y,
+                   clear_support,
+                   palm,
+                   upright,
+                   p->velocity.y,
+                   vlength(hip->angular_velocity));
+        }
         p->vaulting = false;
+        p->grounded = clear_support;
+        p->traversal = (VaultPlan){0};
+        p->rig.root_force = V3(0, 0, 0);
+        p->impact = impact;
+        if (clear_support && balanced)
+        {
+            p->landing_time = .13f;
+            if (!trial)
+            {
+                bf_log(
+                    "vault",
+                    "Cancelled traversal: local supported "
+                    "landing owner=locomotion"
+                );
+            }
+            return VAULT_LANDED;
+        }
+        if (!trial)
+        {
+            bf_log("vault",
+                   "Cancelled traversal: local "
+                   "stabilisation owner=recovery");
+        }
         return VAULT_TRIPPED;
     }
     return VAULT_ACTIVE;
+}
+
+VaultResult vault_advance (
+    Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    MoveInput input,
+    float dt
+)
+{
+    return vault_step(p, world, config, input, dt, false);
 }

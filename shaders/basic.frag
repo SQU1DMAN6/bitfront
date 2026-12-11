@@ -6,10 +6,46 @@ uniform vec3 eye, base_colour, view_forward, view_right, view_up;
 uniform vec2 sky_scale;
 uniform bool diagnostic;
 out vec4 pixel;
-uniform vec3 sun;
+uniform vec3 sun, sun_colour;
+uniform float sun_power, ambient_power, shadow_bias;
+uniform int render_view;
+uniform vec4 surfaces[8];
+uniform sampler2D concrete_normal, albedo_map, normal_map, rough_map, metal_map, ao_map, height_map;
+uniform int map_mask;
+in vec4 surface_tangent;
 uniform sampler2DArray material_atlas;
 uniform sampler2DShadow sun_depth;
-const vec3 haze = vec3(0.73,0.77,0.76);
+uniform vec3 haze;
+uniform float fog_density, cloud_cover, shadow_filter;
+const float pi = 3.14159265359;
+
+vec3 linear_colour(vec3 colour)
+{
+    return mix(colour / 12.92, pow((colour + .055) / 1.055, vec3(2.4)),
+               step(vec3(.04045), colour));
+}
+
+vec3 hemisphere(vec3 n)
+{
+    return mix(vec3(.29,.21,.16), vec3(.76,.88,1.08), n.y * .5 + .5);
+}
+
+vec3 fresnel(float theta, vec3 f0)
+{
+    return f0 + (1.0 - f0) * pow(1.0 - theta, 5.0);
+}
+
+float smith(float cosine, float alpha2)
+{
+    return 2.0 * cosine / max(cosine + sqrt(alpha2 + (1.0-alpha2)*cosine*cosine), .0001);
+}
+
+vec3 normal_sample(sampler2D map, vec2 uv, vec3 n)
+{
+    vec3 t = normalize(surface_tangent.xyz - n * dot(n, surface_tangent.xyz));
+    vec3 b = cross(n, t) * surface_tangent.w;
+    return normalize(mat3(t, b, n) * (texture(map, uv).xyz * 2.0 - 1.0));
+}
 
 float hash(vec3 p)
 {
@@ -53,8 +89,11 @@ float sunlight(vec3 n)
 {
     vec3 uvz = light_clip * .5 + .5;
     float texel = 1.0 / float(textureSize(sun_depth, 0).x);
-    uvz.z -= mix(.00027, .00009, max(dot(n, sun), 0.0));
-    vec2 delta = vec2(texel * .86, texel * 1.22);
+    if (any(lessThan(uvz, vec3(0))) || any(greaterThan(uvz, vec3(1)))) {
+        return 1.0;
+    }
+    uvz.z -= shadow_bias * mix(1.5, .5, max(dot(n, sun), 0.0));
+    vec2 delta = texel * shadow_filter * vec2(.86, 1.22);
     return .25 * (texture(sun_depth, uvz + vec3(delta, 0.0)) +
                   texture(sun_depth, uvz - vec3(delta, 0.0)) +
                   texture(sun_depth, uvz + vec3(-delta.y, delta.x, 0.0)) +
@@ -64,72 +103,130 @@ float sunlight(vec3 n)
 void main()
 {
     if (material == -1) {
+        if (render_view != 0) {
+            pixel = vec4(vec3(.035), 0);
+            return;
+        }
         if (diagnostic) {
             float halo=exp(-dot(local.xy,local.xy)*1.3);
-            pixel=vec4(mix(vec3(.028,.045,.064),vec3(.12,.19,.23),halo),1);
+            pixel=vec4(mix(vec3(.018,.033,.052),vec3(.073,.133,.18),halo),0);
             return;
         }
         vec3 dir=normalize(view_forward+view_right*local.x*sky_scale.x+
                            view_up*local.y*sky_scale.y);
-        vec3 sky=mix(haze,vec3(.36,.55,.68),smoothstep(-.04,.65,dir.y));
-        float glow=pow(max(dot(dir,sun),0.0),24.0);
-        float disc=smoothstep(.9995,.9998,dot(dir,sun));
-        vec3 cloud_pos=vec3(dir.xz/max(dir.y+.20,.10)*2.1,1.4);
-        float cloud=noise(cloud_pos)*.68+noise(cloud_pos*2.3)*.32;
-        sky=mix(sky,vec3(.89,.89,.83),smoothstep(.53,.78,cloud)*
-                 smoothstep(-.02,.25,dir.y)*.73);
-        pixel=vec4(sky+vec3(.16,.12,.064)*glow+vec3(.35,.30,.19)*disc,1);
+        vec3 sky=mix(haze,mix(vec3(.13,.29,.52),vec3(.27,.33,.39),cloud_cover),
+                     smoothstep(-.06,.72,dir.y));
+        float solar = max(dot(dir,sun),0.0);
+        vec3 p=vec3(dir.xz/max(dir.y+.16,.09)*1.5,1.4);
+        float clouds=noise(p)*.62+noise(p*2.52)*.27+noise(p*5.7)*.11;
+        float layer=smoothstep(.62-cloud_cover*.46,.78-cloud_cover*.35,clouds);
+        sky=mix(sky,mix(vec3(.34,.37,.39),vec3(.63,.65,.65),clouds),layer*smoothstep(-.06,.18,dir.y));
+        pixel=vec4(sky+sun_colour*(1.-cloud_cover)*(.12*pow(solar,20.)+
+                          (1.-layer)*2.1*smoothstep(.99955,.99985,solar)),0);
         return;
     }
+
     vec3 n = normalize(surface_normal);
-    vec3 colour = base_colour * vertex_tint;
+    vec3 tint = base_colour * vertex_tint;
+    vec4 surface = surfaces[material];
+    vec2 detail = vec2(.5);
+    float roughness = surface.x, metallic = surface.y, ao = surface.z;
+    // World-space macro variation crosses UV seams and neighbouring props.
+    vec2 plane = abs(n.y) > .55 ? world.xz : (abs(n.x) > abs(n.z) ? world.zy : world.xy);
+    vec2 broad = texture(material_atlas,vec3(plane*.043+vec2(.17,.39),0),2.2).rg;
+    float stain = smoothstep(.34,.67,broad.r);
+    float relief = surface.w;
     if (material == 0) {
         vec2 edge = min(texture_uv, 1.0 - texture_uv);
-        colour *= mix(.72, 1.0, smoothstep(.006, .026, min(edge.x, edge.y)));
-        pixel = vec4(colour * (vec3(.89,.96,1.06)*(.58+.11*n.y) +
-                     vec3(1.0,.87,.65)*max(dot(n, sun), 0.0)*.51), 1.0);
-        return;
-    }
-
-    vec2 detail;
-    float roughness = .87;
-    float relief = .013;
-    if (material == 1) {
-        detail = surface_detail(n, 0.0, .61);
-        float bank = smoothstep(.35, .93, n.y);
-        float mottling = noise(world * 1.14);
-        vec3 soil = mix(vec3(.32,.253,.196), vec3(.48,.378,.277), mottling);
-        colour = mix(soil, colour * (.86 + .28*mottling), bank);
-        relief = mix(.018, .010, bank);
+        tint *= mix(.72, 1.0, smoothstep(.006, .026, min(edge.x, edge.y)));
+    } else if (material == 1 || material == 6) {
+        vec2 soil_uv=plane*mat2(.83,.55,-.55,.83);
+        detail=texture(material_atlas,vec3(soil_uv*.59+broad*.085,0)).rg;
+        float granules=smoothstep(.39,.67,detail.r);
+        float wet=material==6 ? smoothstep(.27,.80,stain*.68+detail.g*.32)*smoothstep(.71,.97,n.y)*(1.-smoothstep(.18,1.2,world.y))
+                              : .14*stain*max(n.y,0.);
+        tint=mix(tint*vec3(.87,.82,.76),tint*vec3(1.12,1.06,.96),granules);
+        tint=mix(tint,tint*vec3(.58,.60,.61),wet);
+        roughness=mix(.96-.10*granules,.29+.14*detail.r,wet);
+        relief *= mix(1.16,.22,wet);
+        ao *= mix(.86,1.,detail.g);
     } else if (material == 2) {
-        detail = texture(material_atlas, vec3(grain_uv * vec2(1.9, .66) + vec2(.13, .41), 1.0)).rg;
-        colour = mix(colour * .86, vec3(.42,.35,.267), .26 * detail.r);
-        roughness = .74;
-        relief = .006;
+        detail=texture(material_atlas,vec3(grain_uv*vec2(1.05,.55)+broad*.021,1)).rg;
+        float fibres=smoothstep(.24,.79,detail.r);
+        float bleached=smoothstep(.30,.68,broad.r*.57+fibres*.43);
+        tint=mix(tint*vec3(.75,.74,.76),vec3(.48,.427,.348),bleached);
+        tint *= mix(.77,1.08,fibres);
+        roughness=clamp(surface.x+.14*bleached-.12*detail.g,0.,1.);
     } else if (material == 3) {
-        detail = surface_detail(n, 2.0, .96);
-        float edge = smoothstep(.42, .50, abs(local.x));
-        colour *= 1.0 - .13*edge;
-        relief = .0024;
+        detail=surface_detail(n,2,.74);
+        float end=smoothstep(.32,.49,abs(local.x));
+        float fold=.5+.5*sin(32.*local.x+8.*local.z+5.*broad.r);
+        tint *= mix(.79,1.08,stain) * (1.-end*.16*fold);
+        roughness=surface.x-.12*stain+.04*fold;
+        detail.g+=.26*end*fold;
+    } else if (material == 4) {
+        detail=texture(material_atlas,vec3(plane*.79,3)).rg;
+        tint=mix(tint*vec3(.71,.81,.66),tint*vec3(1.22,1.07,.76),stain);
+        roughness=surface.x-.08*detail.r;
+    } else if (material == 5) {
+        detail=texture(material_atlas,vec3(plane*.91,4)).rg;
+        float runoff=smoothstep(.35,.66,texture(material_atlas,vec3(plane*vec2(.22,.073),0)).r);
+        float damp=stain*(.62+.38*runoff*(1.-max(n.y,0.)));
+        tint=mix(tint*vec3(.92,.92,.87),tint*vec3(.62,.60,.52),damp);
+        roughness=surface.x-.14*damp;
     } else {
-        detail = surface_detail(n, float(material - 1), .8);
-        relief = .008;
+        detail=texture(material_atlas,vec3(plane*1.34,4)).rg;
+        vec3 border = smoothstep(vec3(.43),vec3(.5),abs(local));
+        float rim = max(min(border.x,border.y),max(min(border.x,border.z),min(border.y,border.z)));
+        float oxide = smoothstep(.36,.64,broad.r*.70 + detail.r*.30 - rim*.16);
+        metallic=surface.y*(1.-oxide);
+        tint=mix(tint*vec3(.80,.81,.83),mix(vec3(.20,.135,.086),vec3(.42,.237,.124),detail.r),oxide);
+        roughness=mix(.34+.18*detail.g,.78+.16*detail.r,oxide);
+        relief *= oxide;
     }
 
-    colour *= mix(.71, 1.29, detail.r);
+    vec3 base = linear_colour(clamp(tint * mix(.76,1.24,detail.r), 0.0, 1.0));
     vec3 bump = relief_normal(n, detail.g * relief);
-    float shadow = sunlight(n);
-    float diffuse = max(dot(bump, sun), 0.0);
-    float sky = .29 + .28 * (bump.y * .5 + .5);
-    float cavity = mix(.79, 1.0, smoothstep(.18, .64, detail.g));
-    vec3 view = normalize(eye - world);
-    vec3 half_vector = normalize(view + sun);
-    float specular = pow(max(dot(bump, half_vector), 0.0), mix(42.0, 13.0, roughness));
-    specular *= diffuse * shadow * (1.0 - roughness) * .065;
-    vec3 irradiance = vec3(.79,.89,1.05) * sky * cavity +
-                      vec3(1.13,.96,.78) * diffuse * shadow * .87;
-    vec3 lit = sqrt(max(colour * colour * irradiance + vec3(specular), vec3(0.0)));
-    float fog = 1.0 - exp(-pow(length(world - eye) * .025, 1.52));
-    lit = mix(lit, haze, fog * .88);
-    pixel = vec4(lit, 1.0);
+    if (material == 5) {
+        bump = normal_sample(concrete_normal, texture_uv * 1.45, bump);
+    } else if (material == 7) {
+        if ((map_mask & 1) != 0) { base = texture(albedo_map, texture_uv).rgb; }
+        if ((map_mask & 2) != 0) { bump = normal_sample(normal_map, texture_uv, bump); }
+        if ((map_mask & 4) != 0) { roughness = texture(rough_map, texture_uv).r; }
+        if ((map_mask & 8) != 0) { metallic = texture(metal_map, texture_uv).r; }
+        if ((map_mask & 16) != 0) { ao = texture(ao_map, texture_uv).r; }
+        if ((map_mask & 32) != 0) {
+            bump = relief_normal(bump, texture(height_map, texture_uv).r * .006);
+        }
+    }
+    roughness = clamp(roughness, .065, 1.0);
+    if (render_view == 1) { pixel = vec4(base, 0); return; }
+    if (render_view == 2) { pixel = vec4(bump * .5 + .5, 0); return; }
+    if (render_view == 3) { pixel = vec4(vec3(roughness), 0); return; }
+    if (render_view == 4) { pixel = vec4(vec3(metallic), 0); return; }
+
+    vec3 v = normalize(eye - world);
+    vec3 h = normalize(v + sun);
+    float nv = max(dot(bump,v), .0001), nl = max(dot(bump,sun), 0.0);
+    float nh = max(dot(bump,h), 0.0), vh = max(dot(v,h), 0.0);
+    vec3 f0 = mix(vec3(.04), base, metallic);
+    vec3 f = fresnel(vh, f0);
+    float a2 = pow(roughness, 4.0);
+    float d = nh*nh*(a2-1.0)+1.0;
+    float ggx = a2 / max(pi*d*d, .000001);
+    float visibility = smith(nv,a2) * smith(nl,a2);
+    vec3 specular = f * (ggx*visibility / max(4.0*nv*nl,.0001));
+    vec3 diffuse = (1.0-f)*(1.0-metallic)*base / pi;
+    float shadow = material == 0 ? 1.0 : sunlight(n);
+    vec3 direct = (diffuse+specular)*sun_colour*(sun_power*nl*shadow);
+    vec3 reflectance = (f0 + (max(vec3(1.0-roughness),f0)-f0)*pow(1.0-nv,5.0)) * mix(.68,.22,roughness);
+    vec3 reflection = reflect(-v,bump);
+    vec3 indirect = ambient_power * ao *
+        (base*(1.0-metallic)*hemisphere(bump) +
+         reflectance*hemisphere(mix(reflection, bump, roughness*.7)));
+    float fog = material == 0 ? 0.0 : 1.0-exp(-length(world-eye)*fog_density);
+    vec3 lit = mix(direct+indirect,haze,fog);
+    float ambient_fraction = clamp((1.-fog)*dot(indirect,vec3(.2126,.7152,.0722)) /
+                                   max(dot(lit,vec3(.2126,.7152,.0722)),.001), 0.0,1.0);
+    pixel = vec4(lit, ambient_fraction);
 }

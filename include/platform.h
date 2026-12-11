@@ -20,7 +20,7 @@ typedef struct
 {
     bool held[SDL_SCANCODE_COUNT];
     bool crouch, prone, vault, jump, query, capture, quit,
-        debug;
+        debug, render_view, render_ao;
     float mouse_x, mouse_y;
 } Input;
 

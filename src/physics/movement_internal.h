@@ -9,6 +9,11 @@ bool player_support (const CollisionWorld *world,
                      float lower,
                      float radius,
                      float *height);
+bool vault_step_onto (Player *p,
+                      const CollisionWorld *world,
+                      MoveConfig config,
+                      Vec3 direction,
+                      bool automatic);
 bool vault_begin (Player *player,
                   const CollisionWorld *world,
                   MoveConfig config,
@@ -25,10 +30,18 @@ VaultResult vault_advance (Player *player,
                            MoveConfig config,
                            MoveInput input,
                            float dt);
-bool vault_withdraw (Player *player,
-                     const CollisionWorld *world,
-                     MoveConfig config,
-                     float dt);
+void player_update_rig (Player *p,
+                        const CollisionWorld *world,
+                        MoveConfig config,
+                        MoveInput input,
+                        float dt);
+bool limbs_bear_weight (const Player *p,
+                        const CollisionWorld *world,
+                        float drop);
+void body_support (Player *p,
+                   const CollisionWorld *world,
+                   MoveConfig config,
+                   float dt);
 VaultPose vault_pose (const Player *player);
 
 #endif

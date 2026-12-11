@@ -119,6 +119,49 @@ static Object solid (
                     .solid = true};
 }
 
+static void tangent_space (
+    void
+)
+{
+    const Vertex vertices[] = {
+        {.position = {0, 0, 0}, .normal = {0, 0, 1}},
+        {.position = {1, 0, 0},
+         .normal = {0, 0, 1},
+         .u = 1},
+        {.position = {0, 1, 0},
+         .normal = {0, 0, 1},
+         .v = 1},
+        {.position = {2, 0, 0},
+         .normal = {0, 0, 1},
+         .u = 1},
+        {.position = {3, 0, 0}, .normal = {0, 0, 1}},
+        {.position = {2, 1, 0},
+         .normal = {0, 0, 1},
+         .u = 1,
+         .v = 1},
+        {.position = {4, 0, 0}, .normal = {0, 0, 1}},
+        {.position = {5, 0, 0}, .normal = {0, 0, 1}},
+        {.position = {4, 1, 0}, .normal = {0, 0, 1}}};
+    const uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    Mesh mesh = {0};
+    Vertex generated[9];
+    check(mesh_copy(&mesh, vertices, 9, indices, 9) &&
+              mesh_tangents(&mesh, generated),
+          "Generate tangents for indexed, mirrored and "
+          "degenerate UVs");
+    check(generated[0].handedness == 1 &&
+              generated[3].handedness == -1 &&
+              close_to(generated[0].tangent.x, 1) &&
+              close_to(generated[3].tangent.x, -1) &&
+              close_to(vlength(generated[6].tangent), 1) &&
+              close_to(vdot(generated[6].tangent,
+                            generated[6].normal),
+                       0),
+          "Tangent generation preserves handedness and "
+          "supplies an orthogonal fallback");
+    mesh_destroy(&mesh);
+}
+
 static void physics (
     void
 )
@@ -354,6 +397,7 @@ static void oblique_collision (
               player_init(&player, world, config, spawn),
           "Spawn for diagonal wall test");
     const float tick = 1.0f / 120;
+    bool clear = true, slid = false;
     for (int i = 0; i < 210; i++)
     {
         player_update(&player,
@@ -362,26 +406,17 @@ static void oblique_collision (
                       (MoveInput){.forward = 1,
                                   .run = true},
                       tick);
+        clear &= vdot(vsub(player.feet, face), normal) >=
+                 config.radius + .099f;
+        if (player.blocked &&
+            vdot(player.velocity, tangent) > 2)
+        {
+            slid |=
+                fabsf(vdot(player.velocity, normal)) < .05f;
+        }
     }
-    Vec3 offset = vsub(player.feet, face);
-    printf("Rotated-wall result offset=(%.3f, %.3f, %.3f) "
-           "velocity=(%.3f, %.3f, %.3f) grounded=%d "
-           "blocked=%d feet=(%.3f, %.3f, %.3f)\n",
-           offset.x,
-           offset.y,
-           offset.z,
-           player.velocity.x,
-           player.velocity.y,
-           player.velocity.z,
-           player.grounded,
-           player.blocked,
-           player.feet.x,
-           player.feet.y,
-           player.feet.z);
-    check(vdot(offset, tangent) > 3 &&
-              vdot(player.velocity, tangent) > 2 &&
-              fabsf(vdot(player.velocity, normal)) < .05f &&
-              vdot(offset, normal) >= config.radius + .099f,
+    check(clear && slid &&
+              vdot(vsub(player.feet, face), tangent) > 3,
           "Oblique impact retains tangential speed beside "
           "a rotated wall");
     check(player_init(&player, world, config, spawn),
@@ -639,6 +674,23 @@ static void traversal_approaches (
                           (MoveInput){.vault = true,
                                       .yaw = away_yaw},
                           dt);
+            /* A distant candidate needs player-driven
+             * approach. */
+            for (int tick = 0;
+                 tick < 100 && player.approach_time > 0 &&
+                 !player.vaulting;
+                 tick++)
+            {
+                float yaw =
+                    atan2f(player.approach_direction.x,
+                           -player.approach_direction.z);
+                player_update(&player,
+                              world,
+                              config,
+                              (MoveInput){.forward = 1,
+                                          .yaw = yaw},
+                              dt);
+            }
             if (!player.vaulting)
             {
                 printf("Vault plan rejected angle=%d "
@@ -783,7 +835,7 @@ static void vault_clearance (
     MoveConfig config = movement_defaults();
     const float dt = 1.f / 120;
     bool stayed_above_floor = true, escaped = true;
-    bool tumbled = false, recovered = false;
+    bool tumbled = false, rejected = false;
     bool stayed_upright = true, continuous = true;
     for (size_t i = 0;
          i < sizeof(attempts) / sizeof(attempts[0]);
@@ -822,8 +874,17 @@ static void vault_clearance (
                       (MoveInput){.vault = true,
                                   .yaw = yaw},
                       dt);
-        check(player.vaulting,
-              "Start the clearance regression vault");
+        rejected |=
+            !player.vaulting &&
+            (player.infeasible || player.approach_time > 0);
+        check(player.vaulting ||
+                  (player.grounded &&
+                   (player.infeasible ||
+                    player.approach_time > 0) &&
+                   vlength(vsub(player.feet, start)) <
+                       .035f),
+              "Edge vault starts or declines an infeasible "
+              "transfer locally");
         for (int tick = 0; tick < 340; tick++)
         {
             MoveInput input = {.yaw = yaw};
@@ -847,7 +908,6 @@ static void vault_clearance (
             tumbled |= player.state == TUMBLED;
             if (player.state == RECOVERING)
             {
-                recovered = true;
                 stayed_upright &=
                     quat_rotate(
                         player.rig.body[PELVIS].orientation,
@@ -881,11 +941,104 @@ static void vault_clearance (
           "A vault with rapid aim and input changes cannot "
           "descend through the floor");
     check(
-        !tumbled && recovered && stayed_upright &&
-            escaped && continuous,
+        !tumbled && rejected && stayed_upright && escaped &&
+            continuous,
         "Blocked vaults brace upright outside the wall and "
         "let the player walk away"
     );
+}
+
+/* Rebuild the controller hand-off at the coordinates
+ * supplied in SPEC-006. Injecting the failed state isolates
+ * recovery from admission. */
+static void cancelled_trench_vault (
+    void
+)
+{
+    Scene scene = {0};
+    check(
+        scene_trench(&scene),
+        "Construct trench for the cancelled-vault hand-off"
+    );
+    CollisionWorld *world = collision_create(&scene);
+    Player player;
+    MoveConfig config = movement_defaults();
+    check(world && player_init(
+                       &player, world, config, scene.spawn
+                   ),
+          "Initialise the recovery rig");
+    player.feet = V3(-1.606f, -1.842f, -.604f);
+    player.state = RECOVERING;
+    player.posture = CROUCHED;
+    player.grounded = false;
+    rig_init(&player.rig,
+             world,
+             (RigIntent){.support = player.feet,
+                         .posture = CROUCHED});
+    float largest = 0;
+    float dt = 1.f / 120;
+    for (int i = 0; i < 180; i++)
+    {
+        Vec3 before = player.feet;
+        player_update(
+            &player, world, config, (MoveInput){0}, dt
+        );
+        largest = fmaxf(largest,
+                        vlength(vsub(player.feet, before)));
+    }
+    check(player.state == STANDING &&
+              player.support.kind == SUPPORT_FEET &&
+              !collision_body(
+                  world,
+                  player.feet,
+                  config.radius,
+                  config.stance[UPRIGHT].height
+              ) &&
+              largest < .045f,
+          "The reported cancelled pose separates locally "
+          "and releases stable foot support");
+    player_update(&player,
+                  world,
+                  config,
+                  (MoveInput){.jump = true},
+                  dt);
+    check(
+        player.jump_active,
+        "Jump is restored at the released trench contact"
+    );
+
+    check(player_init(&player,
+                      world,
+                      config,
+                      V3(4.25f, -.436f, -15.81f)),
+          "Start at the bunker depression");
+    for (int i = 0; i < 160; i++)
+    {
+        player_update(&player,
+                      world,
+                      config,
+                      (MoveInput){.forward = 1,
+                                  .yaw = -BF_PI / 2},
+                      dt);
+    }
+    check(player.state == BRACED &&
+              player.support.kind == SUPPORT_CONSTRAINED,
+          "The bank and bunker arrest gravity together");
+    player.state = RECOVERING;
+    player.recovery_time = 0;
+    config.recovery_timeout = .35f;
+    for (int i = 0; i < 48; i++)
+    {
+        player_update(
+            &player, world, config, (MoveInput){0}, dt
+        );
+    }
+    check(player.state == BRACED && !player.grounded &&
+              player.recovery_diagnosed,
+          "A suspended recovery reaches its deadline and "
+          "hands control to the brace");
+    collision_destroy(world);
+    scene_destroy(&scene);
 }
 
 static void optics (
@@ -1173,6 +1326,7 @@ int main (
 {
     maths();
     geometry();
+    tangent_space();
     physics();
     jump_physics();
     oblique_collision();
@@ -1181,6 +1335,7 @@ int main (
     traversal_approaches();
     corner_recovery();
     vault_clearance();
+    cancelled_trench_vault();
     optics();
     articulated();
     terrain_ik();

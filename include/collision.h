@@ -60,6 +60,21 @@ size_t collision_contacts (const CollisionWorld *world,
                            Vec3 travel,
                            Vec3 *normals,
                            size_t capacity);
+typedef struct
+{
+    Vec3 point, normal;
+    size_t object;
+} SurfaceContact;
+
+/* Geometric contact planes, including load-bearing slopes.
+ */
+size_t collision_manifold (const CollisionWorld *world,
+                           Vec3 feet,
+                           float radius,
+                           float height,
+                           SurfaceContact *contacts,
+                           size_t capacity);
+
 /* Tests mesh surfaces inside a cylindrical band measured
  * from feet. */
 bool collision_span (const CollisionWorld *world,

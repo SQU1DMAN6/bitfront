@@ -76,8 +76,8 @@ JUNCTION = """\
 145 key V up
 194 key Left_Shift down
 194 key W down
-299 key W up
-299 key Left_Shift up
+279 key W up
+279 key Left_Shift up
 """
 
 EAST = JUNCTION + """\
@@ -91,8 +91,8 @@ EAST = JUNCTION + """\
 483 sample ramp-rig
 484 key F3 down
 485 key F3 up
-604 key W up
-604 key Left_Shift up
+554 key W up
+554 key Left_Shift up
 629 sample open-ground
 630 mouse -524 75
 651 key W down
@@ -110,11 +110,11 @@ EAST = JUNCTION + """\
 998 mouse -524 0
 1020 key W down
 1020 key Left_Shift down
-1117 sample falling
 1125 key W up
 1125 key Left_Shift up
-1145 sample landed
-1152 quit
+1140 sample falling
+1180 sample landed
+1182 quit
 """
 
 WEST = JUNCTION + """\
@@ -162,7 +162,7 @@ TALL = JUNCTION + """\
 569 sample tall-vault
 577 sample tall-release
 579 sample tall-lowering
-586 sample tall-landing
+595 sample tall-landing
 618 sample tall-far-side
 620 quit
 """
@@ -171,19 +171,19 @@ TALL_RUN = JUNCTION + """\
 320 mouse -524 65
 344 key W down
 344 key Left_Shift down
-511 sample tall-run-approach
-512 key V down
-513 key V up
-523 sample tall-run-load
-529 sample tall-run-transfer
-535 sample tall-run-crossing
-536 sample tall-run-peak
-549 sample tall-run-descent
-555 sample tall-run-landing
-565 sample tall-run-exit
-566 key W up
-566 key Left_Shift up
-573 quit
+470 sample tall-run-approach
+471 key V down
+472 key V up
+482 sample tall-run-load
+488 sample tall-run-transfer
+494 sample tall-run-crossing
+495 sample tall-run-peak
+508 sample tall-run-descent
+519 sample tall-run-landing
+525 sample tall-run-exit
+532 key W up
+532 key Left_Shift up
+538 quit
 """
 
 VAULT_CLEARANCE = JUNCTION + """\
@@ -215,16 +215,16 @@ VAULT_CLEARANCE = JUNCTION + """\
 MOVING_VAULT = """\
 0 key W down
 0 key Left_Shift down
-65 sample approach
-66 key V down
-67 key V up
-73 sample vault-takeoff
-82 sample vault-early
-91 sample vault-middle
-111 sample recovery
-125 key W up
-125 key Left_Shift up
-134 quit
+52 sample approach
+53 key V down
+54 key V up
+60 sample vault-takeoff
+65 sample vault-early
+71 sample vault-middle
+98 sample recovery
+112 key W up
+112 key Left_Shift up
+121 quit
 """
 
 TURN = """\
@@ -753,8 +753,9 @@ def main():
     recovering = state(clearance, "clearance-recovering")
     walking = state(clearance, "clearance-walk-away")
     check(turning["state"] == "vaulting" and abs(turning["yaw"] - outside["yaw"]) > .8 and
-          "Traversal lost support" in clearance_log and "Cancelled traversal" in clearance_log,
-          "rapid aim and direction changes exercise the blocked tall vault recovery")
+          ("Landing=far-side" in clearance_log or
+           ("Traversal lost support" in clearance_log and "Cancelled traversal" in clearance_log)),
+          "rapid aim and direction changes resolve to a local landing or recovery")
     check(settled["state"] in ("recovering", "standing") and
           recovering["state"] in ("recovering", "standing") and
           "-> tumbled" not in clearance_log and

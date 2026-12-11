@@ -8,6 +8,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <sys/resource.h>
 
 static const double STEP = 1.0 / 120.0;
 static const double PRESENT_INTERVAL = 1.0 / 60.0;
@@ -122,7 +123,8 @@ static bool capture (
            "feet=%.5f,%.5f,%.5f eye=%.5f,%.5f,%.5f "
            "speed=%.5f velocity=%.5f,%.5f,%.5f yaw=%.5f "
            "pitch=%.5f roll=%.5f "
-           "sway=%.5f,%.5f,%.5f blocked=%d t=%.5f debug=%d",
+           "sway=%.5f,%.5f,%.5f blocked=%d t=%.5f debug=%d "
+           "support=%s contacts=%zu load=%.1f",
            name,
            frame,
            width,
@@ -147,7 +149,10 @@ static bool capture (
            view.attachment_offset.z,
            p->blocked,
            sim->elapsed,
-           sim->rig_view);
+           sim->rig_view,
+           support_name(p->support.kind),
+           p->support.count,
+           p->support.normal_load);
     if (!sim->cube)
     {
         rig_debug_sample(&p->rig, name);
@@ -171,6 +176,9 @@ static bool loop (
            worst = 0, steady_total = 0;
     const Uint64 budget = (Uint64)(PRESENT_INTERVAL * 1e9);
     unsigned rendered = 0, steady = 0, over_budget = 0;
+    Uint64 simulation_total = 0;
+    /* 0.1 ms bins, with a final overflow bin. */
+    unsigned durations[2001] = {0};
     for (unsigned frame = 0;; frame++)
     {
         Uint64 start = SDL_GetTicksNS();
@@ -194,6 +202,16 @@ static bool loop (
                    sim->rig_layers);
         }
         input.debug = false;
+        if (input.render_view)
+        {
+            renderer_cycle_view(renderer);
+            input.render_view = false;
+        }
+        if (input.render_ao)
+        {
+            renderer_toggle_ao(renderer);
+            input.render_ao = false;
+        }
         if (input.quit)
         {
             if (replay != NULL && !replay_finished(replay))
@@ -218,12 +236,15 @@ static bool loop (
                 : (double)(start - previous) * 1e-9;
         previous = start;
         accumulator += fmin(seconds, .125);
+        Uint64 simulation_start = SDL_GetTicksNS();
         while (accumulator >= STEP)
         {
             update(sim, world, &input, (float)STEP);
             input_consume(&input);
             accumulator -= STEP;
         }
+        Uint64 simulation_time =
+            SDL_GetTicksNS() - simulation_start;
         float alpha = (float)(accumulator / STEP);
         CameraView view =
             camera_present(&sim->camera, alpha);
@@ -264,7 +285,8 @@ static bool loop (
                                    &sim->previous_rig,
                                    &sim->player.rig,
                                    alpha,
-                                   sim->rig_layers))
+                                   sim->rig_layers,
+                                   &sim->player.support))
                 {
                     bf_log("error",
                            "Building the rig debug view");
@@ -317,7 +339,11 @@ static bool loop (
             {
                 steady++;
                 steady_total += interval;
+                simulation_total += simulation_time;
                 over_budget += interval > budget;
+                unsigned bin =
+                    (unsigned)(interval / 100000);
+                durations[bin < 2000 ? bin : 2000]++;
             }
             rendered++;
         }
@@ -354,11 +380,44 @@ static bool loop (
     {
         bf_log("timing",
                "Ordinary frames=%u mean_ms=%.3f "
-               "over_16.67ms=%u",
+               "over_16.67ms=%u cpu_simulation_ms=%.3f",
                steady,
                (double)steady_total / steady * 1e-6,
-               over_budget);
+               over_budget,
+               simulation_total * 1e-6 / steady);
     }
+    if (steady)
+    {
+        unsigned samples = 0, p50 = 0, p99 = 0;
+        for (unsigned i = 0; i <= 2000; i++)
+        {
+            samples += durations[i];
+            if (!p50 && samples >= (steady + 1) / 2)
+            {
+                p50 = i + 1;
+            }
+            if (samples >= steady - steady / 100)
+            {
+                p99 = i + 1;
+                break;
+            }
+        }
+        bf_log("timing",
+               "Throughput_fps=%.2f p50_ms<=%.1f "
+               "p99_ms<=%.1f one_percent_low_estimate=%.2f",
+               steady * 1e9 / steady_total,
+               p50 * .1,
+               p99 * .1,
+               10000.0 / p99);
+    }
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0)
+    {
+        bf_log("profile",
+               "Peak process RSS KiB=%ld",
+               usage.ru_maxrss);
+    }
+    renderer_profile(renderer);
     return true;
 }
 
@@ -390,7 +449,10 @@ int engine_run (
     }
     bf_log("engine",
            "FtR BitFront scene=%s simulation=120 Hz",
-           options.cube ? "cube" : "trench");
+           options.weathered ? "weathered"
+           : options.cube ? "cube"
+                          : (options.benchmark ? "benchmark"
+                                               : "trench"));
     if (options.replay_path != NULL)
     {
         replay = replay_open(options.replay_path);
@@ -405,8 +467,12 @@ int engine_run (
     {
         goto done;
     }
-    if (!(options.cube ? scene_cube(&scene)
-                       : scene_trench(&scene)))
+    if (!(options.cube
+              ? scene_cube(&scene)
+              : (options.weathered ? scene_weathered(&scene)
+                 : options.benchmark
+                     ? scene_benchmark(&scene)
+                     : scene_trench(&scene))))
     {
         bf_log("error", "Creating scene geometry");
         goto done;
@@ -424,10 +490,13 @@ int engine_run (
     else
     {
         world = collision_create(&scene);
-        if (world == NULL || !player_init(&sim.player,
-                                          world,
-                                          sim.motion,
-                                          scene.spawn))
+        if (world == NULL ||
+            !player_init(&sim.player,
+                         world,
+                         sim.motion,
+                         options.custom_start
+                             ? options.start
+                             : scene.spawn))
         {
             bf_log("error",
                    "Creating collision geometry or finding "
@@ -445,7 +514,7 @@ int engine_run (
            sim.optics.fov * 180 / BF_PI,
            sim.camera.current.yaw,
            sim.camera.current.pitch);
-    renderer = renderer_create(&scene);
+    renderer = renderer_create(&scene, options.render);
     if (renderer == NULL)
     {
         bf_log("error", "Creating the renderer");

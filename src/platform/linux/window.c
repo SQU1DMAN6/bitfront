@@ -29,10 +29,9 @@ bool platform_open (
                SDL_GetError());
         return false;
     }
-    const char *title =
-        diagnostic
-            ? "FtR BitFront | Esc to exit"
-            : "FtR BitFront";
+    const char *title = diagnostic
+                            ? "FtR BitFront | Esc to exit"
+                            : "FtR BitFront";
     platform->window =
         SDL_CreateWindow(title,
                          replay ? 640 : 1152,

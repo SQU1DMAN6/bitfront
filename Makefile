@@ -7,6 +7,8 @@ CLANG_FORMAT ?= clang-format
 PYTHON ?= python3
 GDB ?= gdb
 EVIDENCE_DIR ?= evidence
+GRAPHICS_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-2/verification
+MOVEMENT_EVIDENCE ?= $(EVIDENCE_DIR)/movement-2/verification
 MODE ?= release
 OUT := build/$(MODE)
 APP := $(OUT)/bitfront
@@ -17,15 +19,15 @@ CFLAGS += -O0 -g3
 else
 CFLAGS += -O2 -g
 endif
-SDL_FLAGS = $(shell $(PKG_CONFIG) --cflags sdl3 gl)
-SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 gl)
+SDL_FLAGS = $(shell $(PKG_CONFIG) --cflags sdl3 gl libjpeg)
+SDL_LIBS = $(shell $(PKG_CONFIG) --libs sdl3 gl libjpeg)
 SOURCES := $(shell find src -name '*.c' | sort)
 OBJECTS := $(SOURCES:src/%.c=$(OUT)/%.o)
 HEADERS := $(wildcard include/*.h) $(shell find src -name '*.h' | sort)
 TEST_OBJECTS = $(filter $(OUT)/math/% $(OUT)/geometry/% $(OUT)/world/% $(OUT)/physics/% $(OUT)/camera/% $(OUT)/character/% $(OUT)/core/log.o,$(OBJECTS))
 
 # Public targets
-.PHONY: all build run debug test clean help check-deps check-format
+.PHONY: all build run debug test test-graphics test-movement clean help check-deps check-format
 all: build
 build: $(APP)
 run: $(APP)
@@ -33,13 +35,22 @@ run: $(APP)
 debug:
 	$(MAKE) MODE=debug build
 	$(GDB) --args ./build/debug/bitfront $(ARGS)
-test: $(APP) $(OUT)/unit
-	@mkdir -p "$(EVIDENCE_DIR)/test-results"
-	@status=0; ./$(OUT)/unit > "$(EVIDENCE_DIR)/test-results/unit.txt" 2>&1 || status=$$?; \
-	  cat "$(EVIDENCE_DIR)/test-results/unit.txt"; exit $$status
-	@status=0; $(PYTHON) tests/gameplay.py ./$(APP) "$(EVIDENCE_DIR)" \
-	  > "$(EVIDENCE_DIR)/test-results/gameplay.txt" 2>&1 || status=$$?; \
-	  cat "$(EVIDENCE_DIR)/test-results/gameplay.txt"; exit $$status
+test: test-movement test-graphics
+test-movement: $(APP) $(OUT)/unit
+	@mkdir -p "$(MOVEMENT_EVIDENCE)/test-results"
+	@status=0; ./$(OUT)/unit > "$(MOVEMENT_EVIDENCE)/test-results/unit.txt" 2>&1 || status=$$?; \
+	  cat "$(MOVEMENT_EVIDENCE)/test-results/unit.txt"; exit $$status
+	@status=0; $(PYTHON) tests/gameplay.py ./$(APP) "$(MOVEMENT_EVIDENCE)" \
+	  > "$(MOVEMENT_EVIDENCE)/test-results/gameplay.txt" 2>&1 || status=$$?; \
+	  cat "$(MOVEMENT_EVIDENCE)/test-results/gameplay.txt"; exit $$status
+	@status=0; $(PYTHON) tests/traversal.py ./$(APP) "$(MOVEMENT_EVIDENCE)" \
+	  > "$(MOVEMENT_EVIDENCE)/test-results/traversal.txt" 2>&1 || status=$$?; \
+	  cat "$(MOVEMENT_EVIDENCE)/test-results/traversal.txt"; exit $$status
+test-graphics: $(APP)
+	@mkdir -p "$(GRAPHICS_EVIDENCE)/test-results"
+	@status=0; $(PYTHON) tests/graphics.py ./$(APP) "$(GRAPHICS_EVIDENCE)" \
+	  > "$(GRAPHICS_EVIDENCE)/test-results/graphics.txt" 2>&1 || status=$$?; \
+	  cat "$(GRAPHICS_EVIDENCE)/test-results/graphics.txt"; exit $$status
 check-format:
 	$(CLANG_FORMAT) --dry-run --Werror $(SOURCES) $(HEADERS) $(wildcard tests/*.c)
 clean:
@@ -49,14 +60,16 @@ help:
 	  'make run          Walk the trench (ARGS="--scene cube" for diagnostics)' \
 	  'make debug        Build and launch the debug executable in GDB' \
 	  'make test         Run unit and input-driven tests, retaining evidence' \
+	  'make test-movement Run the traversal and gameplay replays' \
+	  'make test-graphics Run the graphics and asset replays' \
 	  'make check-format Check C formatting' \
 	  'make clean        Remove build outputs' \
 	  'make help         Show targets'
 
 # Dependencies and compilation
 check-deps:
-	@$(PKG_CONFIG) --exists 'sdl3 >= 3.4.0' gl || { \
-	  printf '%s\n' 'Install SDL3 >= 3.4 and OpenGL development packages.' >&2; exit 1; }
+	@$(PKG_CONFIG) --exists 'sdl3 >= 3.4.0' gl libjpeg || { \
+	  printf '%s\n' 'Install SDL3 >= 3.4 OpenGL and libjpeg development packages.' >&2; exit 1; }
 
 $(APP): $(OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(SDL_LIBS) -lm $(LDLIBS) -o $@
@@ -74,7 +87,7 @@ $(OUT)/tests/unit.o: tests/unit.c | check-deps
 
 $(OUT)/renderer/renderer.o: $(OUT)/shaders.inc
 
-SHADERS := shaders/basic.vert shaders/basic.frag shaders/shadow.vert shaders/shadow.frag
+SHADERS := shaders/basic.vert shaders/basic.frag shaders/shadow.vert shaders/shadow.frag shaders/post.vert shaders/post.frag
 
 $(OUT)/shaders.inc: $(SHADERS) Makefile
 	@mkdir -p $(@D)

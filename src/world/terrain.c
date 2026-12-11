@@ -143,7 +143,11 @@ bool terrain_mesh (
                              V3(.36f, .43f, .25f),
                              green);
             mesh->vertices[row * SIDE + column] =
-                (Vertex){V3(x, y, z), normal, x, z, tint};
+                (Vertex){.position = V3(x, y, z),
+                         .normal = normal,
+                         .u = x,
+                         .v = z,
+                         .tint = tint};
         }
     }
     size_t index = 0;

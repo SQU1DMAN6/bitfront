@@ -2,6 +2,7 @@
 #define BF_RIG_DEBUG_H
 
 #include "../../include/camera.h"
+#include "../../include/movement.h"
 
 enum
 {
@@ -19,7 +20,8 @@ bool rig_debug_add (Scene *scene,
                     const Rig *previous,
                     const Rig *current,
                     float alpha,
-                    unsigned mask);
+                    unsigned mask,
+                    const PlayerSupport *support);
 CameraView rig_debug_view (CameraView first_person,
                            const Rig *rig,
                            const CollisionWorld *world);

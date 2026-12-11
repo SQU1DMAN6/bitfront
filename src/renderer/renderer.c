@@ -4,7 +4,10 @@
 
 #include "../../include/log.h"
 #include "../../include/renderer.h"
+#include "framebuffer.h"
+#include "material.h"
 #include "material_texture.h"
+#include "profile.h"
 #include "shaders.inc"
 
 #include <limits.h>
@@ -15,25 +18,97 @@ typedef struct
 {
     GLuint vao, vertices, indices;
     GLsizei count;
+    Bounds bounds;
 } GpuMesh;
-
-typedef struct
-{
-    GLuint target, colour, depth;
-    int width, height;
-} Framebuffer;
 
 struct Renderer
 {
-    GLuint program, sky, materials, shadow;
+    GLuint program, post, sky, materials, shadow;
+    GLuint shadow_sampler, raw_sampler;
+    MaterialTextures maps;
+    RenderConfig config;
+    RenderProfile profile;
     Mat4 light_projection;
     Vec3 light_direction;
     GpuMesh meshes[MESH_COUNT];
     Framebuffer frame;
     GLint model, view_projection, material, eye, colour,
         diagnostic;
-    GLint forward, right, up, sky_scale;
+    GLint forward, right, up, sky_scale, view_mode;
+    GLint post_view, post_ao, post_scale;
 };
+
+void renderer_lighting (
+    RenderConfig *c, bool overcast
+)
+{
+    c->sun_direction = V3(-.57f, .66f, -.48f);
+    c->sun_colour =
+        overcast ? V3(.95f, .97f, 1) : V3(1, .89f, .74f);
+    c->sun_intensity = overcast ? .98f : 3.05f;
+    c->ambient = overcast ? .64f : .34f;
+    c->cloud_cover = overcast ? .84f : .25f;
+    c->shadow_filter = overcast ? 1.85f : .82f;
+    c->fog_colour = overcast ? V3(.34f, .385f, .406f)
+                             : V3(.41f, .46f, .49f);
+    c->fog_density = overcast ? .014f : .008f;
+}
+
+RenderConfig renderer_defaults (
+    void
+)
+{
+    RenderConfig c = {.exposure = 1,
+                      .shadow_distance = 48,
+                      .shadow_bias = .00012f,
+                      .shadow_size = 2048,
+                      .ao_radius = .42f,
+                      .ao_strength = .50f};
+    renderer_lighting(&c, true);
+    return c;
+}
+
+const char *renderer_view_name (
+    RenderView view
+)
+{
+    const char *const names[] = {"final",
+                                 "albedo",
+                                 "normals",
+                                 "roughness",
+                                 "metallic",
+                                 "depth",
+                                 "shadow",
+                                 "ao"};
+    return names[view];
+}
+
+void renderer_cycle_view (
+    Renderer *r
+)
+{
+    r->config.view = (r->config.view + 1) % VIEW_COUNT;
+    bf_log("renderer",
+           "View=%s",
+           renderer_view_name(r->config.view));
+}
+
+void renderer_toggle_ao (
+    Renderer *r
+)
+{
+    r->config.ao = !r->config.ao;
+    bf_log("renderer",
+           "SSAO=%s",
+           r->config.ao ? "on" : "off");
+}
+
+void renderer_profile (
+    Renderer *r
+)
+{
+    profile_log(&r->profile);
+}
 
 typedef struct
 {
@@ -116,6 +191,19 @@ static bool upload (
     {
         return false;
     }
+    Vertex *vertices =
+        malloc(mesh->vertex_count * sizeof(*vertices));
+    if (vertices == NULL || !mesh_tangents(mesh, vertices))
+    {
+        free(vertices);
+        return false;
+    }
+    gpu->bounds = bounds_empty();
+    for (size_t i = 0; i < mesh->vertex_count; i++)
+    {
+        gpu->bounds = bounds_include(gpu->bounds,
+                                     vertices[i].position);
+    }
     glGenVertexArrays(1, &gpu->vao);
     glGenBuffers(1, &gpu->vertices);
     glGenBuffers(1, &gpu->indices);
@@ -124,8 +212,9 @@ static bool upload (
     glBufferData(GL_ARRAY_BUFFER,
                  (GLsizeiptr)(mesh->vertex_count *
                               sizeof(Vertex)),
-                 mesh->vertices,
+                 vertices,
                  GL_STATIC_DRAW);
+    free(vertices);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu->indices);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER,
                  (GLsizeiptr)(mesh->index_count *
@@ -135,9 +224,11 @@ static bool upload (
     const size_t offsets[] = {offsetof(Vertex, position),
                               offsetof(Vertex, normal),
                               offsetof(Vertex, u),
-                              offsetof(Vertex, tint)};
-    const int sizes[] = {3, 3, 2, 3};
-    for (GLuint i = 0; i < 4; i++)
+                              offsetof(Vertex, tint),
+                              offsetof(Vertex, tangent)};
+    const int sizes[] = {3, 3, 2, 3, 4};
+    for (GLuint i = 0; i < sizeof(sizes) / sizeof(sizes[0]);
+         i++)
     {
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i,
@@ -163,29 +254,20 @@ static bool upload (
     return true;
 }
 
-static void framebuffer_destroy (
-    Framebuffer *frame
-)
-{
-    glDeleteRenderbuffers(1, &frame->depth);
-    glDeleteTextures(1, &frame->colour);
-    glDeleteFramebuffers(1, &frame->target);
-    *frame = (Framebuffer){0};
-}
-
 static bool bake_shadows (
     Renderer *r, const Scene *scene
 )
 {
-    enum
-    {
-        SHADOW_SIZE = 2048
-    };
-    const float radius = 48, near = 4, far = 158;
+    Uint64 start = SDL_GetTicksNS();
+    const int size = r->config.shadow_size;
+    const float radius = r->config.shadow_distance,
+                near = 4, far = 2 * radius + 62;
     Vec3 direction = r->light_direction;
-    Mat4 light_view = mat_view(vscale(direction, 80),
-                               vscale(direction, -1),
-                               V3(0, 1, 0));
+    Mat4 light_view =
+        mat_view(vscale(direction, radius + 32),
+                 vscale(direction, -1),
+                 fabsf(direction.y) > .98f ? V3(0, 0, 1)
+                                           : V3(0, 1, 0));
     Mat4 ortho = {{1 / radius,
                    0,
                    0,
@@ -214,8 +296,8 @@ static bool bake_shadows (
     glTexImage2D(GL_TEXTURE_2D,
                  0,
                  GL_DEPTH_COMPONENT24,
-                 SHADOW_SIZE,
-                 SHADOW_SIZE,
+                 size,
+                 size,
                  0,
                  GL_DEPTH_COMPONENT,
                  GL_UNSIGNED_INT,
@@ -236,12 +318,35 @@ static bool bake_shadows (
     glTexParameterfv(GL_TEXTURE_2D,
                      GL_TEXTURE_BORDER_COLOR,
                      clear);
-    glTexParameteri(GL_TEXTURE_2D,
-                    GL_TEXTURE_COMPARE_MODE,
-                    GL_COMPARE_REF_TO_TEXTURE);
-    glTexParameteri(GL_TEXTURE_2D,
-                    GL_TEXTURE_COMPARE_FUNC,
-                    GL_LEQUAL);
+    glGenSamplers(1, &r->raw_sampler);
+    glSamplerParameteri(r->raw_sampler,
+                        GL_TEXTURE_MIN_FILTER,
+                        GL_NEAREST);
+    glSamplerParameteri(r->raw_sampler,
+                        GL_TEXTURE_MAG_FILTER,
+                        GL_NEAREST);
+    glGenSamplers(1, &r->shadow_sampler);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_MIN_FILTER,
+                        GL_LINEAR);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_MAG_FILTER,
+                        GL_LINEAR);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_WRAP_S,
+                        GL_CLAMP_TO_BORDER);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_WRAP_T,
+                        GL_CLAMP_TO_BORDER);
+    glSamplerParameterfv(r->shadow_sampler,
+                         GL_TEXTURE_BORDER_COLOR,
+                         clear);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_COMPARE_MODE,
+                        GL_COMPARE_REF_TO_TEXTURE);
+    glSamplerParameteri(r->shadow_sampler,
+                        GL_TEXTURE_COMPARE_FUNC,
+                        GL_LEQUAL);
     GLuint target = 0;
     glGenFramebuffers(1, &target);
     glBindFramebuffer(GL_FRAMEBUFFER, target);
@@ -254,12 +359,25 @@ static bool bake_shadows (
     glReadBuffer(GL_NONE);
     GLenum status =
         glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLuint timers[2] = {0};
+    GLint bits = 0;
+    if (r->config.profile)
+    {
+        glGetQueryiv(GL_TIMESTAMP,
+                     GL_QUERY_COUNTER_BITS,
+                     &bits);
+    }
     if (status == GL_FRAMEBUFFER_COMPLETE)
     {
-        glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+        if (bits > 0)
+        {
+            glGenQueries(2, timers);
+            glQueryCounter(timers[0], GL_TIMESTAMP);
+        }
+        glViewport(0, 0, size, size);
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.45f, 2);
+        glPolygonOffset(1.1f, 1);
         glClear(GL_DEPTH_BUFFER_BIT);
         glUseProgram(program);
         GLint model =
@@ -273,7 +391,9 @@ static bool bake_shadows (
         for (size_t i = 0; i < scene->count; i++)
         {
             const Object *object = &scene->objects[i];
-            const GpuMesh *mesh = &r->meshes[object->mesh];
+            const GpuMesh *mesh =
+                &r->meshes[scene_render_mesh(scene,
+                                             object)];
             glUniformMatrix4fv(
                 model, 1, GL_FALSE, object->model.m
             );
@@ -284,6 +404,28 @@ static bool bake_shadows (
                            NULL);
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
+        if (timers[1])
+        {
+            glQueryCounter(timers[1], GL_TIMESTAMP);
+        }
+    }
+    double submitted = (SDL_GetTicksNS() - start) * 1e-6;
+    if (timers[1])
+    {
+        GLuint64 first, last;
+        glGetQueryObjectui64v(timers[0],
+                              GL_QUERY_RESULT,
+                              &first);
+        glGetQueryObjectui64v(timers[1],
+                              GL_QUERY_RESULT,
+                              &last);
+        glDeleteQueries(2, timers);
+        if (last >= first)
+        {
+            bf_log("profile",
+                   "Static shadow bake GPU_ms=%.3f",
+                   (last - first) * 1e-6);
+        }
     }
     glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -301,14 +443,18 @@ static bool bake_shadows (
         return false;
     }
     bf_log("resource",
-           "Static sun shadows %dx%d depth=24",
-           SHADOW_SIZE,
-           SHADOW_SIZE);
+           "Static sun shadows %dx%d depth=24 "
+           "distance=%.1f bias=%.6f submit_ms=%.3f",
+           size,
+           size,
+           radius,
+           r->config.shadow_bias,
+           submitted);
     return true;
 }
 
 Renderer *renderer_create (
-    const Scene *scene
+    const Scene *scene, RenderConfig config
 )
 {
     Renderer *r = calloc(1, sizeof(*r));
@@ -316,6 +462,7 @@ Renderer *renderer_create (
     {
         return NULL;
     }
+    r->config = config;
     bf_log("renderer",
            "OpenGL %s | %s | %s | GLSL %s",
            glGetString(GL_VERSION),
@@ -324,11 +471,15 @@ Renderer *renderer_create (
            glGetString(GL_SHADING_LANGUAGE_VERSION));
     r->program = program_create(SOURCE(basic_vert),
                                 SOURCE(basic_frag));
-    if (!r->program)
+    r->post = program_create(SOURCE(post_vert),
+                             SOURCE(post_frag));
+    if (!r->program || !r->post)
     {
         renderer_destroy(r);
         return NULL;
     }
+    r->view_mode =
+        glGetUniformLocation(r->program, "render_view");
     r->model = glGetUniformLocation(r->program, "model");
     r->view_projection =
         glGetUniformLocation(r->program, "view_projection");
@@ -357,7 +508,7 @@ Renderer *renderer_create (
         }
     }
     glDepthFunc(GL_LESS);
-    r->light_direction = vnormal(V3(-.57f, .66f, -.48f));
+    r->light_direction = vnormal(config.sun_direction);
     bool lit = false;
     for (size_t i = 0; i < scene->count; i++)
     {
@@ -366,7 +517,9 @@ Renderer *renderer_create (
     if (lit)
     {
         r->materials = material_texture_create();
-        if (!r->materials || !bake_shadows(r, scene))
+        if (!r->materials ||
+            !material_maps_create(&r->maps, &config) ||
+            !bake_shadows(r, scene))
         {
             renderer_destroy(r);
             return NULL;
@@ -389,6 +542,119 @@ Renderer *renderer_create (
                 r->light_direction.x,
                 r->light_direction.y,
                 r->light_direction.z);
+    glUniform3f(glGetUniformLocation(r->program, "haze"),
+                config.fog_colour.x,
+                config.fog_colour.y,
+                config.fog_colour.z);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "fog_density"),
+                config.fog_density);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "cloud_cover"),
+                config.cloud_cover);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "shadow_filter"),
+                config.shadow_filter);
+    bf_log("light",
+           "cloud_cover=%.2f filter=%.2f fog_density=%.4f "
+           "fog_linear=(%.3f,%.3f,%.3f)",
+           config.cloud_cover,
+           config.shadow_filter,
+           config.fog_density,
+           config.fog_colour.x,
+           config.fog_colour.y,
+           config.fog_colour.z);
+    float surfaces[MAT_COUNT][4];
+    const Surface *presets = material_presets();
+    for (int i = 0; i < MAT_COUNT; i++)
+    {
+        surfaces[i][0] = presets[i].roughness;
+        surfaces[i][1] = presets[i].metallic;
+        surfaces[i][2] = presets[i].ao;
+        surfaces[i][3] = presets[i].relief;
+    }
+    glUniform4fv(glGetUniformLocation(r->program,
+                                      "surfaces[0]"),
+                 MAT_COUNT,
+                 surfaces[0]);
+    glUniform3f(glGetUniformLocation(r->program,
+                                     "sun_colour"),
+                config.sun_colour.x,
+                config.sun_colour.y,
+                config.sun_colour.z);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "sun_power"),
+                config.sun_intensity);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "ambient_power"),
+                config.ambient);
+    glUniform1f(glGetUniformLocation(r->program,
+                                     "shadow_bias"),
+                config.shadow_bias);
+    glUniform1i(glGetUniformLocation(r->program,
+                                     "concrete_normal"),
+                2);
+    const char *const names[MAP_COUNT] = {"albedo_map",
+                                          "normal_map",
+                                          "rough_map",
+                                          "metal_map",
+                                          "ao_map",
+                                          "height_map"};
+    int mask = 0;
+    for (int i = 0; i < MAP_COUNT; i++)
+    {
+        glUniform1i(glGetUniformLocation(r->program,
+                                         names[i]),
+                    3 + i);
+        if (r->maps.maps[i])
+        {
+            mask |= 1 << i;
+        }
+    }
+    glUniform1i(
+        glGetUniformLocation(r->program, "map_mask"), mask
+    );
+    glUseProgram(r->post);
+    glUniform1i(glGetUniformLocation(r->post, "hdr"), 0);
+    glUniform1i(glGetUniformLocation(r->post, "depth_map"),
+                1);
+    glUniform1i(glGetUniformLocation(r->post, "shadow_map"),
+                2);
+    glUniform1f(glGetUniformLocation(r->post, "exposure"),
+                config.exposure);
+    glUniform1f(glGetUniformLocation(r->post,
+                                     "ao_strength"),
+                config.ao_strength);
+    glUniform1f(glGetUniformLocation(r->post, "ao_radius"),
+                config.ao_radius);
+    r->post_view =
+        glGetUniformLocation(r->post, "render_view");
+    r->post_ao =
+        glGetUniformLocation(r->post, "ao_enabled");
+    r->post_scale =
+        glGetUniformLocation(r->post, "projection_scale");
+    if (config.profile)
+    {
+        profile_create(&r->profile);
+    }
+    bf_log("renderer",
+           "Metallic-roughness GGX HDR exposure=%.2f "
+           "sun=%.2f ambient=%.2f view=%s SSAO=%d",
+           config.exposure,
+           config.sun_intensity,
+           config.ambient,
+           renderer_view_name(config.view),
+           config.ao);
+    bf_log("resource",
+           "Texture estimated_bytes=%zu "
+           "shadow_estimated_bytes=%zu",
+           (r->materials
+                ? (size_t)1024 * 1024 * 5 * 2 * 4 / 3
+                : 0) +
+               r->maps.bytes,
+           r->shadow ? (size_t)config.shadow_size *
+                           config.shadow_size * 4
+                     : 0);
     return r;
 }
 
@@ -401,6 +667,10 @@ void renderer_destroy (
         return;
     }
     framebuffer_destroy(&r->frame);
+    material_maps_destroy(&r->maps);
+    profile_destroy(&r->profile);
+    glDeleteSamplers(1, &r->raw_sampler);
+    glDeleteSamplers(1, &r->shadow_sampler);
     glDeleteTextures(1, &r->shadow);
     glDeleteTextures(1, &r->materials);
     for (size_t i = 0; i < MESH_COUNT; i++)
@@ -411,6 +681,7 @@ void renderer_destroy (
     }
     glDeleteVertexArrays(1, &r->sky);
     glDeleteProgram(r->program);
+    glDeleteProgram(r->post);
     free(r);
 }
 
@@ -424,63 +695,13 @@ bool renderer_resize (
     {
         return true;
     }
-    Framebuffer next = {.width = width, .height = height};
-    glGenFramebuffers(1, &next.target);
-    glBindFramebuffer(GL_FRAMEBUFFER, next.target);
-    glGenTextures(1, &next.colour);
-    glBindTexture(GL_TEXTURE_2D, next.colour);
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA8,
-                 width,
-                 height,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 NULL);
-    glTexParameteri(GL_TEXTURE_2D,
-                    GL_TEXTURE_MIN_FILTER,
-                    GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D,
-                    GL_TEXTURE_MAG_FILTER,
-                    GL_NEAREST);
-    glFramebufferTexture2D(GL_FRAMEBUFFER,
-                           GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D,
-                           next.colour,
-                           0);
-    glGenRenderbuffers(1, &next.depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, next.depth);
-    glRenderbufferStorage(
-        GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height
-    );
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER,
-                              GL_DEPTH_ATTACHMENT,
-                              GL_RENDERBUFFER,
-                              next.depth);
-    GLenum status =
-        glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    GLenum error = glGetError();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (status != GL_FRAMEBUFFER_COMPLETE ||
-        error != GL_NO_ERROR)
+    Framebuffer next;
+    if (!framebuffer_create(&next, width, height))
     {
-        bf_log("error",
-               "Framebuffer %dx%d incomplete, status=%#x "
-               "error=%#x",
-               width,
-               height,
-               status,
-               error);
-        framebuffer_destroy(&next);
         return false;
     }
     framebuffer_destroy(&r->frame);
     r->frame = next;
-    bf_log("resource",
-           "Framebuffer %dx%d colour=RGBA8 depth=24",
-           width,
-           height);
     return true;
 }
 
@@ -491,8 +712,46 @@ static void uniform_vec (
     glUniform3f(location, vector.x, vector.y, vector.z);
 }
 
+/* Transform the six clip planes into local mesh space,
+ * then reject boxes outside any plane. */
+static bool visible (
+    Bounds bounds, Mat4 clip
+)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        for (int sign = -1; sign <= 1; sign += 2)
+        {
+            Vec3 n =
+                V3(clip.m[3] + sign * clip.m[axis],
+                   clip.m[7] + sign * clip.m[4 + axis],
+                   clip.m[11] + sign * clip.m[8 + axis]);
+            Vec3 extreme =
+                V3(n.x >= 0 ? bounds.max.x : bounds.min.x,
+                   n.y >= 0 ? bounds.max.y : bounds.min.y,
+                   n.z >= 0 ? bounds.max.z : bounds.min.z);
+            if (vdot(n, extreme) + clip.m[15] +
+                    sign * clip.m[12 + axis] <
+                0)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void bind (
+    GLuint unit, GLenum type, GLuint id, GLuint sampler
+)
+{
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(type, id);
+    glBindSampler(unit, sampler);
+}
+
 bool renderer_draw (
-    const Renderer *r,
+    Renderer *r,
     const Scene *scene,
     CameraView view,
     bool diagnostic
@@ -507,14 +766,24 @@ bool renderer_draw (
         mat_perspective(view.fov, aspect, .055f, 160);
     Mat4 vp = mat_mul(projection,
                       mat_view(view.eye, forward, up));
+    Uint64 started = SDL_GetTicksNS();
+    RenderProfile *profile = &r->profile;
+    profile_begin(profile, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, r->frame.target);
     glViewport(0, 0, width, height);
     glClear(GL_DEPTH_BUFFER_BIT);
     glUseProgram(r->program);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, r->shadow);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, r->materials);
+    glUniform1i(r->view_mode, r->config.view);
+    bind(0, GL_TEXTURE_2D_ARRAY, r->materials, 0);
+    bind(1, GL_TEXTURE_2D, r->shadow, r->shadow_sampler);
+    bind(2, GL_TEXTURE_2D, r->maps.normal, 0);
+    for (int i = 0; i < MAP_COUNT; i++)
+    {
+        if (r->maps.maps[i])
+        {
+            bind(3 + i, GL_TEXTURE_2D, r->maps.maps[i], 0);
+        }
+    }
     uniform_vec(r->eye, view.eye);
     uniform_vec(r->forward, forward);
     uniform_vec(r->up, up);
@@ -526,27 +795,82 @@ bool renderer_draw (
         r->view_projection, 1, GL_FALSE, vp.m
     );
     glUniform1i(r->diagnostic, diagnostic);
-    glUniform1i(r->material, -1);
-    glDisable(GL_DEPTH_TEST);
-    glBindVertexArray(r->sky);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
+    GLuint vao = 0;
+    int material = -1;
     for (size_t i = 0; i < scene->count; i++)
     {
         const Object *object = &scene->objects[i];
-        const GpuMesh *mesh = &r->meshes[object->mesh];
+        MeshKind kind = scene_render_mesh(scene, object);
+        const GpuMesh *mesh = &r->meshes[kind];
+        if (!visible(mesh->bounds,
+                     mat_mul(vp, object->model)))
+        {
+            profile->culled++;
+            continue;
+        }
         glUniformMatrix4fv(
             r->model, 1, GL_FALSE, object->model.m
         );
         uniform_vec(r->colour, object->colour);
-        glUniform1i(r->material, object->material);
-        glBindVertexArray(mesh->vao);
+        if (material != (int)object->material)
+        {
+            material = object->material;
+            glUniform1i(r->material, material);
+        }
+        if (vao != mesh->vao)
+        {
+            vao = mesh->vao;
+            glBindVertexArray(vao);
+        }
+        GLsizei indices = mesh->count;
+        if (kind == MESH_GRASS)
+        {
+            Vec3 centre = V3(object->model.m[12],
+                             object->model.m[13],
+                             object->model.m[14]);
+            float distance = fmaxf(
+                .1f, vdot(vsub(centre, view.eye), forward)
+            );
+            float pixels = .5f * height * projection.m[5] *
+                           fabsf(object->model.m[5]) /
+                           distance;
+            int blades = (int)clampf(ceilf(.43f * pixels),
+                                     4,
+                                     GRASS_BLADES);
+            indices = blades * (mesh->count / GRASS_BLADES);
+        }
         glDrawElements(
-            GL_TRIANGLES, mesh->count, GL_UNSIGNED_INT, NULL
+            GL_TRIANGLES, indices, GL_UNSIGNED_INT, NULL
         );
+        profile->draws++;
     }
+    /* Shade the sky only at pixels still at the far depth.
+     */
     glDisable(GL_CULL_FACE);
+    glDepthFunc(GL_LEQUAL);
+    glUniform1i(r->material, -1);
+    glBindVertexArray(r->sky);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    profile_end(profile);
+    Uint64 submitted = SDL_GetTicksNS();
+    profile_begin(profile, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, r->frame.output);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glUseProgram(r->post);
+    glUniform1i(r->post_view, r->config.view);
+    glUniform1i(r->post_ao, r->config.ao);
+    glUniform2f(r->post_scale,
+                projection.m[0],
+                projection.m[5]);
+    bind(0, GL_TEXTURE_2D, r->frame.colour, 0);
+    bind(1, GL_TEXTURE_2D, r->frame.depth, 0);
+    bind(2, GL_TEXTURE_2D, r->shadow, r->raw_sampler);
+    glBindVertexArray(r->sky);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0,
                       0,
@@ -559,6 +883,15 @@ bool renderer_draw (
                       GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    profile_end(profile);
+    profile_frame(profile);
+    profile->frames++;
+    profile->cpu[0] += submitted - started;
+    profile->cpu[1] += SDL_GetTicksNS() - submitted;
+    if (r->config.wait_for_gpu)
+    {
+        glFinish();
+    }
     GLenum error = glGetError();
     if (error != GL_NO_ERROR)
     {
@@ -585,7 +918,7 @@ bool renderer_capture (
                SDL_GetError());
         return false;
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, r->frame.target);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, r->frame.output);
     glPixelStorei(GL_PACK_ROW_LENGTH, image->pitch / 4);
     glReadPixels(0,
                  0,

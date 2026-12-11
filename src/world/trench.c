@@ -322,7 +322,7 @@ bool scene_trench (
         sandbags(scene) && bracing(scene) &&
         bunker(scene, -8, -2, 0) &&
         bunker(scene, 2.3f, -15, BF_PI / 2) &&
-        scenery(scene);
+        scenery(scene) && scene_detail_meshes(scene);
     if (ready)
     {
         bf_log("world",

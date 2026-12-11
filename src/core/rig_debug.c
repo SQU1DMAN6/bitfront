@@ -179,7 +179,8 @@ bool rig_debug_add (
     const Rig *a,
     const Rig *b,
     float alpha,
-    unsigned mask
+    unsigned mask,
+    const PlayerSupport *support
 )
 {
     const RigSegment *segments = rig_segments();
@@ -323,6 +324,32 @@ bool rig_debug_add (
                        QUAT_IDENTITY,
                        V3(.115f, .034f, .115f),
                        V3(.32f, 1, .40f)))
+            {
+                return false;
+            }
+        }
+    }
+    if (mask & DEBUG_CONTACTS)
+    {
+        for (size_t i = 0; i < support->count; i++)
+        {
+            const SurfaceContact *hit =
+                &support->contacts[i];
+            Vec3 colour =
+                support->kind == SUPPORT_CONSTRAINED
+                    ? V3(1, .28f, .07f)
+                    : V3(.85f, .75f, .15f);
+            if (!shape(scene,
+                       hit->point,
+                       QUAT_IDENTITY,
+                       V3(.055f, .055f, .055f),
+                       colour) ||
+                !line(scene,
+                      hit->point,
+                      vadd(hit->point,
+                           vscale(hit->normal, .26f)),
+                      .018f,
+                      colour))
             {
                 return false;
             }

@@ -16,7 +16,8 @@ typedef enum
     AIRBORNE,
     LANDING,
     TUMBLED,
-    RECOVERING
+    RECOVERING,
+    BRACED
 } MoveState;
 typedef enum
 {
@@ -37,6 +38,7 @@ typedef struct
         turn_acceleration, gravity, jump_speed;
     float radius, step_up, ground_snap, wall_stop_angle,
         max_lean;
+    float recovery_timeout;
     float vault_reach, vault_height, vault_span,
         vault_duration, vault_step_height,
         vault_hurdle_height;
@@ -50,8 +52,8 @@ typedef struct
 
 typedef struct
 {
-    Vec3 start, landing, direction, safe_ground,
-        ankle_start[2], ankle_end[2], hand;
+    Vec3 start, landing, direction, ankle_start[2],
+        ankle_end[2], hand;
     float crown, lift, elapsed, duration, entry_speed,
         travel, ascent, descent, near_edge, far_edge,
         launch_distance, launch_time, phase, stalled;
@@ -60,20 +62,41 @@ typedef struct
     bool raised, launched;
 } VaultPlan;
 
+typedef enum
+{
+    SUPPORT_AIR,
+    SUPPORT_FEET,
+    SUPPORT_BODY,
+    SUPPORT_MULTIPLE,
+    SUPPORT_CONSTRAINED
+} SupportKind;
+
+typedef struct
+{
+    SupportKind kind;
+    SurfaceContact contacts[8];
+    size_t count;
+    float resisted_time, normal_load;
+} PlayerSupport;
+
+const char *support_name (SupportKind kind);
 typedef struct
 {
     Rig rig;
     Vec3 feet, velocity, spawn, wall_normal;
     VaultPlan traversal;
+    PlayerSupport support;
+    Vec3 approach_point, approach_direction;
+    float approach_time;
     float landing_time, impact, recovery_time, fall_side,
         fall_yaw, failed_vault_time, jump_time,
         blocked_time;
     uint32_t invalid_state_mask;
     Posture posture;
     MoveState state;
-    bool grounded, blocked, vaulting, jump_active,
-        overlap_reported, contact_reported,
-        vault_withdrawal;
+    bool infeasible, grounded, blocked, vaulting,
+        jump_active, overlap_reported, contact_reported,
+        recovery_diagnosed;
 } Player;
 
 const char *vault_style_name (VaultStyle style);

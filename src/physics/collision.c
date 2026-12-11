@@ -343,6 +343,8 @@ typedef struct
     Vec3 normals[8];
     float depths[8];
     size_t normal_count;
+    SurfaceContact *manifold;
+    size_t capacity;
     bool find_normal;
 } BodyQuery;
 
@@ -367,7 +369,7 @@ static bool face_body (
     bool positive = false, negative = false;
     float r2 = query->radius * query->radius;
     float closest = INFINITY;
-    Vec3 nearest = V3(0, 0, 0);
+    Vec3 nearest = V3(0, 0, 0), point = top[0];
     for (size_t i = 0; i < count; i++)
     {
         Vec3 a = vsub(top[i], query->centre);
@@ -390,6 +392,7 @@ static bool face_body (
         {
             closest = distance;
             nearest = V3(-px, 0, -pz);
+            point = vmix(top[i], top[(i + 1) % count], t);
         }
         float side = a.x * b.z - a.z * b.x;
         positive |= side > 1e-7f;
@@ -410,6 +413,42 @@ static bool face_body (
             vcross(vsub(face->points.b, face->points.a),
                    vsub(face->points.c, face->points.a))
         );
+        if (query->manifold != NULL)
+        {
+            Vec3 centre = query->centre;
+            centre.y = clampf(point.y,
+                              query->bounds.min.y,
+                              query->bounds.max.y);
+            if (vdot(plane, vsub(centre, point)) < -.0001f)
+            {
+                plane = vscale(plane, -1);
+            }
+            /* At the outer rim of a roof or ledge the
+             * contact is lateral, even for its horizontal
+             * top and underside. */
+            if (fabsf(plane.y) > .96f &&
+                distance > query->radius - .018f)
+            {
+                plane = vnormal(nearest);
+            }
+            for (size_t i = 0; i < query->normal_count; i++)
+            {
+                SurfaceContact *existing =
+                    &query->manifold[i];
+                if (existing->object == face->object &&
+                    vdot(existing->normal, plane) > .95f)
+                {
+                    return true;
+                }
+            }
+            if (query->normal_count < query->capacity)
+            {
+                query->manifold[query->normal_count++] =
+                    (SurfaceContact){
+                        point, plane, face->object};
+            }
+            return true;
+        }
         if (face->terrain && fabsf(plane.y) < .78f)
         {
             /* An internal terrain triangle edge is not a
@@ -581,4 +620,26 @@ size_t collision_contacts (
         normals[i] = query.normals[i];
     }
     return count;
+}
+
+size_t collision_manifold (
+    const CollisionWorld *w,
+    Vec3 feet,
+    float radius,
+    float height,
+    SurfaceContact *contacts,
+    size_t capacity
+)
+{
+    BodyQuery query = body_query(
+        feet, radius + .007f, .035f, height - .006f
+    );
+    query.find_normal = true;
+    query.manifold = contacts;
+    query.capacity = capacity;
+    if (capacity && contacts)
+    {
+        body_node(w, 0, &query);
+    }
+    return query.normal_count;
 }

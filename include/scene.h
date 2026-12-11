@@ -11,6 +11,8 @@ typedef enum
     MAT_CANVAS,
     MAT_FOLIAGE,
     MAT_STONE,
+    MAT_MUD,
+    MAT_METAL,
     MAT_COUNT
 } Material;
 
@@ -33,6 +35,11 @@ typedef struct
 
 /* Constructors own CPU geometry until scene_destroy. */
 bool scene_cube (Scene *scene);
+bool scene_benchmark (Scene *scene);
+bool scene_weathered (Scene *scene);
+bool scene_detail_meshes (Scene *scene);
+MeshKind scene_render_mesh (const Scene *scene,
+                            const Object *object);
 bool scene_trench (Scene *scene);
 bool scene_add (Scene *scene, Object object);
 void scene_destroy (Scene *scene);

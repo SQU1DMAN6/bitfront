@@ -23,6 +23,7 @@ MoveConfig movement_defaults (
                         .ground_snap = .13f,
                         .wall_stop_angle = 15 * BF_PI / 180,
                         .max_lean = .385f,
+                        .recovery_timeout = 1.2f,
                         .vault_reach = 1.05f,
                         .vault_height = 1.50f,
                         .vault_span = 2.60f,
@@ -46,7 +47,8 @@ const char *movement_state_name (
                                         "airborne",
                                         "landing",
                                         "tumbled",
-                                        "recovering"};
+                                        "recovering",
+                                        "braced"};
     return names[state];
 }
 
@@ -112,8 +114,10 @@ bool player_init (
     {
         return false;
     }
-    *p = (Player){
-        .feet = spawn, .spawn = spawn, .grounded = true};
+    *p = (Player){.feet = spawn,
+                  .spawn = spawn,
+                  .grounded = true,
+                  .support.kind = SUPPORT_FEET};
     rig_init(&p->rig,
              world,
              (RigIntent){.support = spawn,
@@ -182,6 +186,22 @@ static Vec3 horizontal_candidate (
 )
 {
     Vec3 next = vadd(p->feet, delta);
+    if (!p->grounded && p->support.kind >= SUPPORT_BODY)
+    {
+        /* Follow the supporting bank along the slot, rising
+         * only by the local plane gradient over this tick's
+         * displacement. */
+        float lift = 0;
+        for (size_t i = 0; i < p->support.count; i++)
+        {
+            Vec3 n = p->support.contacts[i].normal;
+            if (n.y > .26f)
+            {
+                lift = fmaxf(lift, -vdot(n, delta) / n.y);
+            }
+        }
+        next.y += fminf(lift, 1.65f * vlength(delta));
+    }
     float floor;
     if (p->grounded && player_support(world,
                                       next,
@@ -243,7 +263,8 @@ static Vec3 wall_slide (
 static bool recover_overlap (
     Player *p,
     const CollisionWorld *world,
-    MoveConfig config
+    MoveConfig config,
+    float dt
 )
 {
     float height = config.stance[p->posture].height;
@@ -255,15 +276,33 @@ static bool recover_overlap (
         return false;
     }
     const float increment = .01f;
-    const float maximum = fminf(.15f, config.radius * .60f);
+    const float maximum = config.radius * 2;
+    SurfaceContact contacts[16];
+    size_t count = collision_manifold(
+        world, p->feet, config.radius, height, contacts, 16
+    );
     Vec3 best = p->feet;
     float best_distance = INFINITY;
     for (int direction = 0; direction < 16; direction++)
     {
         float angle = 2 * BF_PI * direction / 16;
         Vec3 axis = V3(cosf(angle), 0, sinf(angle));
+        bool outward = true;
+        for (size_t i = 0; i < count; i++)
+        {
+            Vec3 n = contacts[i].normal;
+            if (n.y >= -.1f && vdot(axis, n) < -.06f)
+            {
+                outward = false;
+                break;
+            }
+        }
+        if (!outward)
+        {
+            continue;
+        }
         for (float distance = increment;
-             distance <= maximum;
+             distance <= fminf(maximum, best_distance);
              distance += increment)
         {
             Vec3 candidate =
@@ -293,7 +332,25 @@ static bool recover_overlap (
         return false;
     }
     Vec3 escape = vnormal(vsub(best, p->feet));
-    p->feet = best;
+    float step = fminf(best_distance, 1.6f * dt);
+    Vec3 next = vadd(p->feet, vscale(escape, step));
+    SurfaceContact trial[16];
+    size_t after = collision_manifold(
+        world, next, config.radius, height, trial, 16
+    );
+    for (size_t j = 0; j < after; j++)
+    {
+        bool known = false;
+        for (size_t i = 0; i < count; i++)
+        {
+            known |= contacts[i].object == trial[j].object;
+        }
+        if (!known)
+        {
+            return false;
+        }
+    }
+    p->feet = next;
     Vec3 horizontal_velocity =
         V3(p->velocity.x, 0, p->velocity.z);
     float inward = vdot(horizontal_velocity, escape);
@@ -304,10 +361,14 @@ static bool recover_overlap (
         p->velocity.x = horizontal_velocity.x;
         p->velocity.z = horizontal_velocity.z;
     }
-    bf_log("recovery",
-           "Resolved player overlap by %.3f metres",
-           best_distance);
-    p->overlap_reported = false;
+    if (!p->overlap_reported)
+    {
+        bf_log("recovery",
+               "Separating local contacts distance=%.3f "
+               "rate=1.60 m/s",
+               best_distance);
+    }
+    p->overlap_reported = true;
     return true;
 }
 
@@ -315,10 +376,11 @@ static void horizontal (
     Player *p,
     const CollisionWorld *world,
     MoveConfig config,
-    Vec3 delta
+    Vec3 delta,
+    float dt
 )
 {
-    recover_overlap(p, world, config);
+    recover_overlap(p, world, config, dt);
     bool blocked = false;
     size_t blocked_contacts = 0;
     Vec3 blocked_normal = V3(0, 0, 0);
@@ -429,6 +491,7 @@ static void vertical (
     float dt
 )
 {
+    bool resisted = false;
     float down =
         p->grounded ? config.ground_snap
                     : fmaxf(0, -p->velocity.y * dt) + .015f;
@@ -459,6 +522,20 @@ static void vertical (
         p->feet.y = floor;
         p->velocity.y = 0;
         p->grounded = true;
+        if (p->overlap_reported &&
+            collision_body(
+                world,
+                p->feet,
+                config.radius,
+                config.stance[p->posture].height
+            ))
+        {
+            /* A floor under an occupied hull does not
+             * provide clearance for ordinary locomotion or
+             * a jump. */
+            p->grounded = false;
+            resisted = true;
+        }
     }
     else
     {
@@ -489,13 +566,34 @@ static void vertical (
                 }
             }
             next = clear;
+            resisted = p->velocity.y < 0;
             p->velocity.y = 0;
+        }
+        else if (p->velocity.y < 0 &&
+                 limbs_bear_weight(p,
+                                   world,
+                                   p->feet.y - next.y))
+        {
+            next.y = p->feet.y;
+            p->velocity.y = 0;
+            resisted = true;
         }
         p->feet = next;
         if (p->jump_active)
         {
             p->jump_time += dt;
         }
+    }
+    if (resisted)
+    {
+        body_support(p, world, config, dt);
+        p->jump_active = false;
+    }
+    else
+    {
+        p->support = (PlayerSupport){
+            .kind =
+                p->grounded ? SUPPORT_FEET : SUPPORT_AIR};
     }
     if (p->feet.y < -12)
     {
@@ -512,6 +610,8 @@ static void stabilise_after_impact (
 {
     p->posture = CROUCHED;
     p->recovery_time = 0;
+    p->recovery_diagnosed = false;
+    p->jump_active = false;
     bf_log(
         "movement",
         "Bracing after impact without rotating the ragdoll"
@@ -536,38 +636,77 @@ static void recover (
                           dt);
     p->velocity.x = next.x;
     p->velocity.z = next.z;
-    horizontal(p, world, config, vscale(next, dt));
+    horizontal(p, world, config, vscale(next, dt), dt);
     vertical(p, world, config, dt);
-    if (!p->grounded)
-    {
-        return;
-    }
     p->recovery_time += dt;
-    if (p->state == TUMBLED && p->recovery_time > .50f &&
-        vlength(next) < .30f &&
-        !collision_body(world,
-                        p->feet,
-                        config.radius,
-                        config.stance[CROUCHED].height))
+    const RigBody *hip = &p->rig.body[PELVIS];
+    bool stable =
+        quat_rotate(hip->orientation, V3(0, 1, 0)).y >
+            .64f &&
+        vlength(hip->angular_velocity) < 3 &&
+        fabsf(p->rig.centre_of_mass.x - p->feet.x) <
+            config.radius &&
+        fabsf(p->rig.centre_of_mass.z - p->feet.z) <
+            config.radius &&
+        p->rig.joint_error < .02f &&
+        vlength(p->velocity) < 1.2f;
+    bool timeout =
+        p->recovery_time >= config.recovery_timeout;
+    if (timeout && !p->recovery_diagnosed)
     {
-        p->posture = CROUCHED;
-        p->recovery_time = 0;
-        change_state(p, RECOVERING);
+        bf_log("recovery",
+               "Deadline %.2fs support=%s stable=%d "
+               "contacts=%zu",
+               p->recovery_time,
+               support_name(p->support.kind),
+               stable,
+               p->support.count);
+        p->recovery_diagnosed = true;
     }
-    if (p->state == RECOVERING && p->recovery_time > .39f)
+    if (p->grounded &&
+        ((stable && p->recovery_time > .39f) || timeout))
     {
-        if (!collision_body(world,
-                            p->feet,
-                            config.radius,
-                            config.stance[UPRIGHT].height))
+        for (int stance = stable ? UPRIGHT : CROUCHED;
+             stance <= LYING;
+             stance++)
         {
-            p->posture = UPRIGHT;
-            change_state(p, STANDING);
+            if (!collision_body(
+                    world,
+                    p->feet,
+                    config.radius,
+                    config.stance[stance].height
+                ))
+            {
+                p->posture = (Posture)stance;
+                bf_log("recovery",
+                       "Supported release %.3fs stance=%d "
+                       "owner=locomotion",
+                       p->recovery_time,
+                       stance);
+                change_state(p,
+                             stance == UPRIGHT
+                                 ? STANDING
+                                 : (stance == CROUCHED
+                                        ? CROUCHING
+                                        : PRONE));
+                return;
+            }
         }
-        else
-        {
-            change_state(p, CROUCHING);
-        }
+    }
+    if (timeout)
+    {
+        /* Hand gravity back to falling, or contact-limited
+         * input to the braced controller. Neither
+         * transition sets a transform. */
+        bf_log("recovery",
+               "Local handover support=%s owner=%s",
+               support_name(p->support.kind),
+               p->support.kind == SUPPORT_AIR ? "gravity"
+                                              : "brace");
+        change_state(p,
+                     p->support.kind == SUPPORT_AIR
+                         ? FALLING
+                         : BRACED);
     }
 }
 
@@ -590,11 +729,6 @@ static void move_pelvis (
             bf_log("movement",
                    "Jump and vault inputs ignored during "
                    "recovery");
-        }
-        if (p->vault_withdrawal &&
-            vault_withdraw(p, world, config, dt))
-        {
-            return;
         }
         recover(p, world, config, dt);
         return;
@@ -622,7 +756,29 @@ static void move_pelvis (
     }
     posture(p, world, config, input);
     Vec3 front = V3(sinf(input.yaw), 0, -cosf(input.yaw));
-    if (input.vault)
+    bool reassess = false;
+    if (p->approach_time > 0)
+    {
+        p->approach_time -= dt;
+        float advance =
+            vdot(vsub(p->feet, p->approach_point),
+                 p->approach_direction);
+        if (p->approach_time <= 0 || input.forward < -.1f ||
+            input.jump || input.crouch || input.prone ||
+            vdot(front, p->approach_direction) < .62f ||
+            !p->grounded)
+        {
+            p->approach_time = 0;
+            bf_log("vault",
+                   "Approach cancelled owner=locomotion");
+        }
+        else
+        {
+            reassess =
+                input.forward > .1f && advance > .085f;
+        }
+    }
+    if (input.vault || reassess)
     {
         Vec3 travel = V3(p->velocity.x, 0, p->velocity.z);
         Vec3 approach =
@@ -653,7 +809,7 @@ static void move_pelvis (
                           approach,
                           .78f,
                           &obstruction);
-        if (risky_attempt)
+        if (risky_attempt && p->approach_time <= 0)
         {
             p->failed_vault_time = .19f;
         }
@@ -673,10 +829,21 @@ static void move_pelvis (
             );
         }
     }
+    if (!input.jump && !input.vault && p->blocked &&
+        p->grounded && p->posture == UPRIGHT &&
+        input.forward > .5f &&
+        vdot(front, p->wall_normal) < -.65f &&
+        vault_step_onto(p, world, config, front, true))
+    {
+        p->blocked = false;
+        change_state(p, VAULTING);
+        return;
+    }
     if (input.jump)
     {
-        if (p->grounded && p->landing_time <= 0 &&
-            p->posture == UPRIGHT &&
+        if (p->grounded &&
+            p->support.kind == SUPPORT_FEET &&
+            p->landing_time <= 0 && p->posture == UPRIGHT &&
             fabsf(p->velocity.y) < .20f)
         {
             Vec3 launch_wish =
@@ -716,10 +883,11 @@ static void move_pelvis (
         {
             bf_log("jump",
                    "Ignored: grounded=%d posture=%d "
-                   "vertical_speed=%.3f",
+                   "vertical_speed=%.3f support=%s",
                    p->grounded,
                    p->posture,
-                   p->velocity.y);
+                   p->velocity.y,
+                   support_name(p->support.kind));
         }
     }
     bool running = input.run && p->posture == UPRIGHT;
@@ -730,6 +898,20 @@ static void move_pelvis (
              vscale(V3(-front.z, 0, front.x), input.right));
     float magnitude = vlength(wish);
     Vec3 target = vscale(wish, speed / fmaxf(1, magnitude));
+    if (p->support.kind >= SUPPORT_BODY)
+    {
+        Vec3 planes[8];
+        size_t count = 0;
+        for (size_t i = 0; i < p->support.count; i++)
+        {
+            Vec3 n = p->support.contacts[i].normal;
+            if (fabsf(n.y) < .25f)
+            {
+                planes[count++] = vnormal(V3(n.x, 0, n.z));
+            }
+        }
+        target = wall_slide(target, planes, count, 0);
+    }
     float rate =
         p->grounded
             ? (magnitude > 0 ? config.acceleration
@@ -759,7 +941,8 @@ static void move_pelvis (
         p,
         world,
         config,
-        V3(p->velocity.x * dt, 0, p->velocity.z * dt)
+        V3(p->velocity.x * dt, 0, p->velocity.z * dt),
+        dt
     );
     Vec3 response = V3(p->velocity.x, 0, p->velocity.z);
     if (p->failed_vault_time > 0 && p->blocked &&
@@ -774,7 +957,8 @@ static void move_pelvis (
     if (!p->grounded)
     {
         state =
-            p->jump_active
+            p->support.kind != SUPPORT_AIR ? BRACED
+            : p->jump_active
                 ? (p->jump_time < .12f ? JUMPING : AIRBORNE)
                 : FALLING;
     }
@@ -863,7 +1047,7 @@ static void validate_state (
     p->invalid_state_mask = invalid;
 }
 
-void player_update (
+void player_update_rig (
     Player *p,
     const CollisionWorld *world,
     MoveConfig config,
@@ -871,29 +1055,6 @@ void player_update (
     float dt
 )
 {
-    Vec3 previous_feet = p->feet;
-    move_pelvis(p, world, config, input, dt);
-    float requested = hypotf(input.forward, input.right);
-    float displacement =
-        vlength(vsub(p->feet, previous_feet));
-    if (p->blocked && p->grounded && requested > .25f &&
-        displacement < .002f)
-    {
-        p->blocked_time += dt;
-        if (p->blocked_time > .35f && !p->contact_reported)
-        {
-            bf_log("collision",
-                   "Persistent contact: no tangential "
-                   "escape for %.2f seconds",
-                   p->blocked_time);
-            p->contact_reported = true;
-        }
-    }
-    else
-    {
-        p->blocked_time = 0;
-        p->contact_reported = false;
-    }
     float speed = hypotf(p->velocity.x, p->velocity.z);
     rig_update(
         &p->rig,
@@ -921,5 +1082,67 @@ void player_update (
                      speed > .65f},
         dt
     );
+}
+void player_update (
+    Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    MoveInput input,
+    float dt
+)
+{
+    SupportKind prior = p->support.kind;
+    Vec3 previous_feet = p->feet;
+    move_pelvis(p, world, config, input, dt);
+    if (p->grounded)
+    {
+        p->support = (PlayerSupport){
+            .kind = SUPPORT_FEET,
+            .normal_load = p->rig.mass * config.gravity};
+    }
+    else if (p->vaulting)
+    {
+        p->support = (PlayerSupport){.kind = SUPPORT_AIR};
+        if (p->rig.hand_contact && p->rig.hand_load > 1)
+        {
+            p->support.kind = SUPPORT_BODY;
+            p->support.normal_load = p->rig.hand_load;
+        }
+    }
+    if (prior != p->support.kind)
+    {
+        bf_log("support",
+               "%s -> %s contacts=%zu resisted=%.3f "
+               "feet=(%.3f,%.3f,%.3f)",
+               support_name(prior),
+               support_name(p->support.kind),
+               p->support.count,
+               p->support.resisted_time,
+               p->feet.x,
+               p->feet.y,
+               p->feet.z);
+    }
+    float requested = hypotf(input.forward, input.right);
+    float displacement =
+        vlength(vsub(p->feet, previous_feet));
+    if (p->blocked && p->grounded && requested > .25f &&
+        displacement < .002f)
+    {
+        p->blocked_time += dt;
+        if (p->blocked_time > .35f && !p->contact_reported)
+        {
+            bf_log("collision",
+                   "Persistent contact: no tangential "
+                   "escape for %.2f seconds",
+                   p->blocked_time);
+            p->contact_reported = true;
+        }
+    }
+    else
+    {
+        p->blocked_time = 0;
+        p->contact_reported = false;
+    }
+    player_update_rig(p, world, config, input, dt);
     validate_state(p);
 }

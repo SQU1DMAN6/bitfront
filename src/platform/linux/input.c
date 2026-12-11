@@ -41,6 +41,12 @@ static void key_event (
     case SDL_SCANCODE_F:
         input->query = true;
         break;
+    case SDL_SCANCODE_F4:
+        input->render_view = true;
+        break;
+    case SDL_SCANCODE_F5:
+        input->render_ao = true;
+        break;
     case SDL_SCANCODE_F12:
         input->capture = true;
         break;
