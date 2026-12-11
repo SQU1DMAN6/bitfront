@@ -22,7 +22,7 @@ MoveConfig movement_defaults (
                         .step_up = .17f,
                         .ground_snap = .13f,
                         .wall_stop_angle = 15 * BF_PI / 180,
-                        .max_lean = .385f,
+                        .max_lean = 1.0f,
                         .recovery_timeout = 1.2f,
                         .vault_reach = 1.05f,
                         .vault_height = 1.50f,
