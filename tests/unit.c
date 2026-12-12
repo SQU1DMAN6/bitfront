@@ -1,5 +1,6 @@
 #include "../include/camera.h"
 #include "../include/movement.h"
+#include "../src/world/terrain.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -960,6 +961,16 @@ static void cancelled_trench_vault (
         scene_trench(&scene),
         "Construct trench for the cancelled-vault hand-off"
     );
+    /* Retain the old slot as an isolated recovery fixture.
+     * The authored trench now covers it with steel panels.
+     */
+    for (size_t i = 0; i < scene.count; i++)
+    {
+        if (scene.objects[i].material == MAT_METAL)
+        {
+            scene.objects[i].solid = false;
+        }
+    }
     CollisionWorld *world = collision_create(&scene);
     Player player;
     MoveConfig config = movement_defaults();
@@ -1061,6 +1072,7 @@ static void optics (
     {
         camera_update(&finer, config, &rig, 1.0f / 120);
     }
+    camera_look(&coarser, config, 265, 91);
     for (int i = 0; i < 12; i++)
     {
         camera_update(&coarser, config, &rig, 1.0f / 60);
@@ -1073,10 +1085,13 @@ static void optics (
           "time");
     check(vlength(vsub(finer.current.eye, rig.eye)) <
                   .001f &&
-              fabsf(finer.current.yaw - .16f) < .003f &&
-              fabsf(finer.current.pitch + .12f) < .003f,
-          "Camera converges to the rigid head position and "
-          "orientation");
+              fabsf(finer.current.yaw - finer.target_yaw) <
+                  .01f &&
+              fabsf(finer.current.pitch -
+                    finer.target_pitch) < .003f &&
+              fabsf(finer.current.roll - .04f) < .003f,
+          "Camera follows independent look targets and "
+          "retains physical head roll");
     rig.eye = V3(1.0f, 1.71f, 0);
     camera_update(&finer, config, &rig, 1.0f / 120);
     check(vlength(vsub(finer.current.eye, rig.eye)) <=
@@ -1320,6 +1335,265 @@ static void terrain_ik (
     scene_destroy(&scene);
 }
 
+static bool sack_seam (
+    const Mesh *mesh
+)
+{
+    unsigned rings = 0;
+    for (size_t i = 0; i < mesh->vertex_count; i++)
+    {
+        const Vertex *start = &mesh->vertices[i];
+        if (start->v != 0 || start->u <= 0 || start->u >= 1)
+        {
+            continue;
+        }
+        const Vertex *end = start;
+        for (size_t j = i + 1; j < mesh->vertex_count; j++)
+        {
+            const Vertex *candidate = &mesh->vertices[j];
+            if (candidate->u == start->u &&
+                candidate->v == 1)
+            {
+                end = candidate;
+                break;
+            }
+        }
+        if (end == start ||
+            !(vlength(vsub(end->position,
+                           start->position)) < .0001f) ||
+            !(vlength(vsub(end->normal, start->normal)) <
+              .005f))
+        {
+            return false;
+        }
+        rings++;
+    }
+    return rings > 0;
+}
+
+static void display_geometry (
+    void
+)
+{
+    Scene scene = {0};
+    check(scene_weathered(&scene),
+          "Construct the weathered display meshes");
+    check(sack_seam(&scene.meshes[MESH_SACK]) &&
+              sack_seam(&scene.meshes[MESH_SACK_SLACK]) &&
+              sack_seam(&scene.meshes[MESH_SACK_LOOSE]),
+          "All sack profiles close smoothly across the UV "
+          "seam");
+    scene_destroy(&scene);
+}
+
+static void trench_display (
+    void
+)
+{
+    Scene scene = {0};
+    check(scene_trench(&scene),
+          "Build the trench and its visual terrain tiles");
+    check(scene.objects[0].solid &&
+              scene.objects[0].mesh == MESH_TERRAIN &&
+              scene_render_mesh(&scene,
+                                &scene.objects[0]) ==
+                  MESH_TRENCH_DISPLAY,
+          "The collision terrain retains its authored mesh "
+          "and selects a display tile");
+    float max_gap = 0;
+    unsigned rings = 0, sticks = 0;
+    bool physical = false, facing = true;
+    for (float z = -15; z < 10; z += .41f)
+    {
+        float a =
+            terrain_display_height(&scene, 8 - .0001f, z);
+        float b =
+            terrain_display_height(&scene, 8 + .0001f, z);
+        max_gap = fmaxf(max_gap, fabsf(a - b));
+    }
+    check(max_gap < .002f,
+          "Fine and coarse terrain samples meet across the "
+          "tile edge");
+    for (size_t i = 0; i < scene.count; i++)
+    {
+        const Object *object = &scene.objects[i];
+        if (object->mesh < MESH_SCATTER)
+        {
+            continue;
+        }
+        physical |= object->solid;
+        const Mesh *mesh = &scene.meshes[object->mesh];
+        if (object->material == MAT_TIMBER)
+        {
+            sticks += mesh->index_count / 3;
+        }
+        if (object->material == MAT_STONE)
+        {
+            for (size_t j = 0; j < mesh->index_count;
+                 j += 3)
+            {
+                Vec3 a = mesh->vertices[mesh->indices[j]]
+                             .position;
+                Vec3 b =
+                    mesh->vertices[mesh->indices[j + 1]]
+                        .position;
+                Vec3 c =
+                    mesh->vertices[mesh->indices[j + 2]]
+                        .position;
+                facing &=
+                    vcross(vsub(b, a), vsub(c, a)).y > 0;
+                rings++;
+            }
+        }
+    }
+    check(!physical && rings > 0 && sticks > 0,
+          "Trench gravel and branches exist exclusively in "
+          "visual batches");
+    check(facing,
+          "Gravel remains visible with back-face culling "
+          "enabled");
+    scene_destroy(&scene);
+}
+
+static void steep_contact (
+    void
+)
+{
+    Scene scene = {0};
+    Object slope =
+        solid(MESH_PLANE, V3(0, 0, 0), V3(12, 1, 10));
+    slope.model =
+        mat_mul(mat_rotation(V3(1, 0, 0), 1), slope.model);
+    check(mesh_plane(&scene.meshes[MESH_PLANE]) &&
+              scene_add(&scene,
+                        solid(MESH_PLANE,
+                              V3(0, 0, 0),
+                              V3(12, 1, 12))) &&
+              scene_add(&scene, slope),
+          "Construct a steep face above a walkable floor");
+    CollisionWorld *world = collision_create(&scene);
+    MoveConfig config = movement_defaults();
+    Player p;
+    check(world &&
+              player_init(&p, world, config, V3(0, 0, 1)),
+          "Spawn below the steep face");
+    p.feet = V3(0,
+                tanf(1.f) * (.45f + config.radius) + .016f,
+                -.45f);
+    p.grounded = false;
+    p.state = BRACED;
+    p.support = (PlayerSupport){
+        .kind = SUPPORT_BODY,
+        .count = 1,
+        .contacts = {{p.feet, V3(0, cosf(1), sinf(1)), 1}}};
+    rig_init(&p.rig, world, (RigIntent){.support = p.feet});
+    float start_y = p.feet.y, peak = start_y;
+    for (int i = 0; i < 105; i++)
+    {
+        player_update(&p,
+                      world,
+                      config,
+                      (MoveInput){.forward = 1,
+                                  .right = .45f},
+                      1.f / 120);
+        peak = fmaxf(peak, p.feet.y);
+    }
+    printf("Steep face uphill gain=%.3f m, final height "
+           "change=%.3f m\n",
+           peak - start_y,
+           p.feet.y - start_y);
+    check(peak <= start_y + .012f &&
+              p.feet.y < start_y - .25f,
+          "Pressing uphill along a single steep face "
+          "cannot generate lift");
+    for (int i = 0; i < 105; i++)
+    {
+        player_update(&p,
+                      world,
+                      config,
+                      (MoveInput){.forward = -1},
+                      1.f / 120);
+    }
+    check(p.grounded && p.feet.z > .45f && p.feet.y < .03f,
+          "The player slides down and walks away from "
+          "steep contact");
+    check(collision_capsule(world,
+                            V3(0, .63f, -.4f),
+                            V3(.38f, .63f, -.4f),
+                            .08f,
+                            .08f) &&
+              !collision_capsule(world,
+                                 V3(0, .08f, .60f),
+                                 V3(.32f, .08f, .60f),
+                                 .10f,
+                                 .08f),
+          "Limb capsules detect an oblique wall and admit "
+          "floor contact");
+    collision_destroy(world);
+    scene_destroy(&scene);
+}
+
+static void prone_clearance (
+    void
+)
+{
+    Scene scene = {0};
+    check(mesh_plane(&scene.meshes[MESH_PLANE]) &&
+              mesh_cube(&scene.meshes[MESH_CUBE],
+                        V3(1, 1, 1)) &&
+              scene_add(&scene,
+                        solid(MESH_PLANE,
+                              V3(0, 0, 0),
+                              V3(7, 1, 7))) &&
+              scene_add(&scene,
+                        solid(MESH_CUBE,
+                              V3(0, .85f, -.4f),
+                              V3(2, .30f, 2))) &&
+              scene_add(&scene,
+                        solid(MESH_CUBE,
+                              V3(0, .5f, -1.15f),
+                              V3(2, 1, .20f))),
+          "Build a low passage with a dead end");
+    CollisionWorld *world = collision_create(&scene);
+    MoveConfig config = movement_defaults();
+    Player p;
+    check(world && player_init(
+                       &p, world, config, V3(0, 0, 1.55f)
+                   ),
+          "Spawn outside the low passage");
+    for (int i = 0; i < 510; i++)
+    {
+        player_update(&p,
+                      world,
+                      config,
+                      (MoveInput){.prone = i == 0,
+                                  .forward = i > 70},
+                      1.f / 120);
+    }
+    float blocked_at = p.feet.z;
+    const RigBody *head = &p.rig.body[HEAD];
+    check(
+        p.posture == LYING && vlength(p.velocity) < .10f &&
+            !rig_low_blocked(&p.rig, world, p.feet, NULL) &&
+            blocked_at < .3f && head->position.z > -1.0f,
+        "The head stops at the dead end when overhead "
+        "clearance prevents crouching"
+    );
+    for (int i = 0; i < 216; i++)
+    {
+        player_update(&p,
+                      world,
+                      config,
+                      (MoveInput){.forward = -1},
+                      1.f / 120);
+    }
+    check(p.posture == LYING && p.grounded &&
+              p.feet.z > blocked_at + .9f,
+          "The player can reverse out while prone");
+    collision_destroy(world);
+    scene_destroy(&scene);
+}
+
 int main (
     void
 )
@@ -1339,5 +1613,9 @@ int main (
     optics();
     articulated();
     terrain_ik();
+    display_geometry();
+    trench_display();
+    steep_contact();
+    prone_clearance();
     return EXIT_SUCCESS;
 }

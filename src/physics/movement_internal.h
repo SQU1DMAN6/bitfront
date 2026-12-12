@@ -38,6 +38,7 @@ void player_update_rig (Player *p,
 bool limbs_bear_weight (const Player *p,
                         const CollisionWorld *world,
                         float drop);
+bool opposed_support (const PlayerSupport *support);
 void body_support (Player *p,
                    const CollisionWorld *world,
                    MoveConfig config,

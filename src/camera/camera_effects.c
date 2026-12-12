@@ -34,9 +34,22 @@ void camera_update (
         lag = vscale(lag, config.max_head_lag / length);
     }
     view->eye = vadd(rig->eye, lag);
+    Vec3 rig_forward = quat_rotate(rig->head, V3(0, 0, -1));
+    Vec3 rig_up = quat_rotate(rig->head, V3(0, 1, 0));
+    float rig_yaw = atan2f(rig_forward.x, -rig_forward.z);
+    Vec3 rig_right = V3(cosf(rig_yaw), 0, sinf(rig_yaw));
+    float rig_roll =
+        atan2f(vdot(rig_up, rig_right),
+               vdot(rig_up,
+                    vcross(rig_right, rig_forward)));
+    /* A collision-constrained head pose must not lock
+     * camera aim. */
+    Quat look = quat_angles(camera->target_pitch,
+                            -camera->target_yaw,
+                            rig_roll);
     camera->head =
         quat_blend(camera->head,
-                   rig->head,
+                   look,
                    1 - expf(-config.angular_rate * dt));
     Vec3 forward = quat_rotate(camera->head, V3(0, 0, -1));
     Vec3 up = quat_rotate(camera->head, V3(0, 1, 0));

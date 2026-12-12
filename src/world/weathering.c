@@ -9,21 +9,35 @@ MeshKind scene_render_mesh (
     const Scene *s, const Object *o
 )
 {
+    if (o->mesh == MESH_TERRAIN &&
+        s->meshes[MESH_TRENCH_DISPLAY].index_count)
+    {
+        return MESH_TRENCH_DISPLAY;
+    }
+    if (o->mesh == MESH_TERRAIN &&
+        s->meshes[MESH_BANK_DISPLAY].index_count)
+    {
+        return MESH_BANK_DISPLAY;
+    }
     if (s->meshes[MESH_WORN_BOX].index_count &&
         o->material != MAT_DIAGNOSTIC)
     {
         if (o->mesh == MESH_CUBE)
         {
-            return MESH_WORN_BOX;
+            return o->material == MAT_STONE
+                       ? MESH_WORN_STONE
+                   : o->material == MAT_METAL
+                       ? MESH_WORN_METAL
+                       : MESH_WORN_BOX;
         }
         if (o->mesh == MESH_BAG &&
             o->material == MAT_CANVAS)
         {
-            float phase =
-                o->model.m[12] + o->model.m[14] * .45f;
-            return phase - floorf(phase) > .5f
-                       ? MESH_SACK
-                       : MESH_SACK_SLACK;
+            float phase = sinf(o->model.m[12] * 3.28f +
+                               o->model.m[14] * 1.73f);
+            return phase < -.32f  ? MESH_SACK_SLACK
+                   : phase > .42f ? MESH_SACK_LOOSE
+                                  : MESH_SACK;
         }
         if (o->material == MAT_FOLIAGE &&
             (o->mesh == MESH_PRISM || o->mesh == MESH_BAG))
@@ -51,12 +65,12 @@ static void grid_cell (
 }
 
 static bool worn_box (
-    Mesh *m, const Mesh *cube
+    Mesh *m, const Mesh *cube, Material material
 )
 {
     enum
     {
-        SIDE = 5
+        SIDE = 7
     };
     if (!mesh_allocate(m,
                        6 * SIDE * SIDE,
@@ -65,7 +79,9 @@ static bool worn_box (
         return false;
     }
     size_t index = 0;
-    const float at[] = {0, .022f, .5f, .978f, 1};
+    float rim = material == MAT_METAL ? .012f : .037f;
+    const float at[] = {
+        0, rim, .13f, .51f, .84f, 1 - rim, 1};
     for (unsigned face = 0; face < 6; face++)
     {
         const Vertex *corners = cube->vertices + face * 4;
@@ -80,21 +96,47 @@ static bool worn_box (
                                    corners[2].position,
                                    at[x]),
                               at[y]);
-                Vec3 inner = V3(clampf(p.x, -.478f, .478f),
-                                clampf(p.y, -.478f, .478f),
-                                clampf(p.z, -.478f, .478f));
+                float rad = .5f - rim;
+                Vec3 inner = V3(clampf(p.x, -rad, rad),
+                                clampf(p.y, -rad, rad),
+                                clampf(p.z, -rad, rad));
                 Vec3 n = vnormal(vsub(p, inner));
-                float wear = .020f + .002f * sinf(19 * p.x +
-                                                  7 * p.y -
-                                                  12 * p.z);
+                Vec3 damage = material == MAT_STONE
+                                  ? V3(-.46f, .48f, .43f)
+                              : material == MAT_METAL
+                                  ? V3(.05f, .36f, .50f)
+                                  : V3(.47f, .46f, -.19f);
+                Vec3 d = vsub(p, damage);
+                float damage_size =
+                    material == MAT_STONE ? .42f : .19f;
+                float chip =
+                    expf(-vdot(d, d) *
+                         (material == MAT_STONE ? 74 : 38));
+                float depth =
+                    rim * (.22f + damage_size * chip);
+                float wear =
+                    .82f * rim +
+                    .16f * rim *
+                        sinf(19 * p.x + 7 * p.y - 12 * p.z);
                 unsigned a = (face * SIDE + y) * SIDE + x;
                 m->vertices[a] = (Vertex){
                     .position =
-                        vadd(inner, vscale(n, wear)),
-                    .normal = n,
+                        vadd(inner,
+                             vscale(n, wear - depth)),
+                    .normal = vnormal(vsub(
+                        n,
+                        vscale(vsub(d,
+                                    vscale(n, vdot(n, d))),
+                               .60f * chip)
+                    )),
                     .u = at[x],
                     .v = at[y],
-                    .tint = V3(1, 1, 1)};
+                    .tint = vscale(
+                        V3(1, 1, 1),
+                        1 - chip * (material == MAT_STONE
+                                        ? .12f
+                                        : .052f)
+                    )};
                 if (x + 1 < SIDE && y + 1 < SIDE)
                 {
                     grid_cell(m->indices + index, a, SIDE);
@@ -107,7 +149,7 @@ static bool worn_box (
 }
 
 static Vec3 sack_point (
-    float x, float angle
+    float x, float angle, float sag
 )
 {
     float edge = powf(fabsf(x), 3.3f);
@@ -116,14 +158,24 @@ static Vec3 sack_point (
         .025f * sinf(13 * x + 3 * angle) * sinf(2 * angle) +
         .012f * cosf(22 * x + angle);
     float cy = cosf(angle), cz = sinf(angle);
+    float end = powf(fabsf(x), 4.f);
+    float folded = sag * (.18f + .73f * end) *
+                   sinf(8.7f * x + 4 * angle + 1.5f * sag) *
+                   cosf(2 * angle);
+    float welt =
+        expf(-82 * powf(cy - .12f * sinf(5 * x + sag), 2));
     return V3(.5f * x,
               .5f * taper *
                       copysignf(powf(fabsf(cy), .68f), cy) *
-                      (1 + crease) -
-                  .035f * (1 - x * x) * cy * cy,
+                      (1 + crease + folded * .28f) -
+                  .035f * (1 - x * x) * cy * cy +
+                  sag * (.021f * sinf(5 * x + 2 * angle) -
+                         .015f * cosf(3 * angle)),
               .53f * taper *
-                  copysignf(powf(fabsf(cz), .69f), cz) *
-                  (1 + crease));
+                      copysignf(powf(fabsf(cz), .69f), cz) *
+                      (1 + crease + .065f * welt +
+                       folded * .18f) +
+                  sag * .026f * sinf(4 * x + angle));
 }
 
 static bool sack (
@@ -148,19 +200,18 @@ static bool sack (
         for (unsigned j = 0; j <= SIDES; j++)
         {
             float t = 2 * BF_PI * j / SIDES;
-            Vec3 along = vsub(sack_point(x + .001f, t),
-                              sack_point(x - .001f, t));
-            Vec3 around = vsub(sack_point(x, t + .001f),
-                               sack_point(x, t - .001f));
+            Vec3 along =
+                vsub(sack_point(x + .001f, t, sag),
+                     sack_point(x - .001f, t, sag));
+            Vec3 around =
+                vsub(sack_point(x, t + .001f, sag),
+                     sack_point(x, t - .001f, sag));
             unsigned a = r * (SIDES + 1) + j;
-            Vec3 point = sack_point(x, t);
-            point.y += sag * (.024f * sinf(5 * x + 2 * t) -
-                              .012f * cosf(3 * t));
-            point.z += sag * .021f * sinf(4 * x + t);
-            float welt =
-                expf(-180 *
-                     powf(cosf(t) - .06f * sinf(5 * x), 2));
-            point.z *= 1 + .04f * welt;
+            Vec3 point = sack_point(x, t, sag);
+            float welt = expf(
+                -82 *
+                powf(cosf(t) - .12f * sinf(5 * x + sag), 2)
+            );
             m->vertices[a] = (Vertex){
                 .position = point,
                 .normal = vnormal(vcross(around, along)),
@@ -271,8 +322,16 @@ bool scene_detail_meshes (
 )
 {
     return worn_box(&s->meshes[MESH_WORN_BOX],
-                    &s->meshes[MESH_CUBE]) &&
-           sack(&s->meshes[MESH_SACK], 0) &&
-           sack(&s->meshes[MESH_SACK_SLACK], 1) &&
+                    &s->meshes[MESH_CUBE],
+                    MAT_TIMBER) &&
+           worn_box(&s->meshes[MESH_WORN_STONE],
+                    &s->meshes[MESH_CUBE],
+                    MAT_STONE) &&
+           worn_box(&s->meshes[MESH_WORN_METAL],
+                    &s->meshes[MESH_CUBE],
+                    MAT_METAL) &&
+           sack(&s->meshes[MESH_SACK], .65f) &&
+           sack(&s->meshes[MESH_SACK_SLACK], -.82f) &&
+           sack(&s->meshes[MESH_SACK_LOOSE], 1.37f) &&
            grass(&s->meshes[MESH_GRASS]);
 }

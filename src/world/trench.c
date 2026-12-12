@@ -1,12 +1,11 @@
 #include "../../include/log.h"
-#include "../../include/scene.h"
+#include "environment.h"
 #include "terrain.h"
 
 #include <math.h>
 
 static const Vec3 timber = {.32f, .22f, .14f};
 static const Vec3 canvas = {.56f, .50f, .32f};
-static const Vec3 stone = {.39f, .37f, .33f};
 
 static bool place (
     Scene *scene,
@@ -212,65 +211,62 @@ static bool bunker (
                  true);
 }
 
-static float random_unit (
-    uint32_t *seed
+static bool bunker_aprons (
+    Scene *s, float x, float z, float yaw
 )
 {
-    *seed = *seed * 1664525u + 1013904223u;
-    return (float)(*seed >> 8) / 16777216.0f;
+    const float width = 3.46f, near = 1.16f, far = 2.57f;
+    const float thickness = .062f;
+    float roof = terrain_height(x, z) + 2.45f;
+    Mat4 frame = mat_mul(mat_translate(V3(x, 0, z)),
+                         mat_rotation(V3(0, 1, 0), yaw));
+    for (int side = -1; side <= 1; side += 2)
+    {
+        float bank = INFINITY;
+        for (int across = -3; across <= 3; across++)
+        {
+            Vec3 tip = mat_point(
+                frame, V3(width * across / 6, 0, side * far)
+            );
+            bank =
+                fminf(bank, terrain_height(tip.x, tip.z));
+        }
+        bank -= .065f;
+        float span = side * (far - near),
+              rise = bank - roof;
+        float pitch = atan2f(-rise, far - near) * side;
+        Vec3 centre = V3(0,
+                         .5f * (bank + roof) -
+                             .5f * thickness * cosf(pitch),
+                         side * near + .5f * span -
+                             .5f * thickness * sinf(pitch));
+        Mat4 model = mat_mul(
+            frame,
+            mat_mul(
+                mat_translate(centre),
+                mat_mul(mat_rotation(V3(1, 0, 0), pitch),
+                        mat_scale(V3(width,
+                                     thickness,
+                                     hypotf(span, rise))))
+            )
+        );
+        if (!scene_add(s,
+                       (Object){model,
+                                V3(.55f, .55f, .52f),
+                                MESH_CUBE,
+                                MAT_METAL,
+                                true}))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
-static bool scenery (
+static bool shrubs (
     Scene *s
 )
 {
-    uint32_t seed = 51892;
-    for (int i = 0; i < 330; i++)
-    {
-        float x = 56 * (random_unit(&seed) - .5f);
-        float z = 56 * (random_unit(&seed) - .5f);
-        float height = .15f + .49f * random_unit(&seed);
-        float yaw = 2 * BF_PI * random_unit(&seed);
-        float y = terrain_height(x, z);
-        if (terrain_trench(x, z) > .2f)
-        {
-            continue;
-        }
-        Vec3 foliage = vmix(V3(.30f, .35f, .17f),
-                            V3(.54f, .53f, .29f),
-                            random_unit(&seed));
-        if (i % 8 == 0)
-        {
-            if (!place(s,
-                       MESH_PRISM,
-                       MAT_STONE,
-                       stone,
-                       V3(x, y - .018f, z),
-                       V3(height,
-                          .28f * height,
-                          height * .72f),
-                       yaw,
-                       false))
-            {
-                return false;
-            }
-            continue;
-        }
-        for (int blade = 0; blade < 2; blade++)
-        {
-            if (!place(s,
-                       MESH_PRISM,
-                       MAT_FOLIAGE,
-                       foliage,
-                       V3(x + blade * .11f, y - .04f, z),
-                       V3(.17f, height, .06f),
-                       yaw + blade * 1.5f,
-                       false))
-            {
-                return false;
-            }
-        }
-    }
     const Vec3 shrubs[] = {{12, 0, -10},
                            {19, 0, 5},
                            {-10, 0, 8},
@@ -322,7 +318,11 @@ bool scene_trench (
         sandbags(scene) && bracing(scene) &&
         bunker(scene, -8, -2, 0) &&
         bunker(scene, 2.3f, -15, BF_PI / 2) &&
-        scenery(scene) && scene_detail_meshes(scene);
+        bunker_aprons(scene, -8, -2, 0) &&
+        bunker_aprons(scene, 2.3f, -15, BF_PI / 2) &&
+        shrubs(scene) && scene_detail_meshes(scene) &&
+        terrain_display_meshes(scene) &&
+        environment_trench_scatter(scene);
     if (ready)
     {
         bf_log("world",

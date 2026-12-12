@@ -100,6 +100,25 @@ bool limbs_bear_weight (
     }
     return false;
 }
+bool opposed_support (
+    const PlayerSupport *s
+)
+{
+    for (size_t i = 0; i < s->count; i++)
+    {
+        Vec3 a = s->contacts[i].normal;
+        for (size_t j = 0; j < i; j++)
+        {
+            Vec3 b = s->contacts[j].normal;
+            if (a.x * b.x + a.z * b.z < -.24f)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Called only when the downward sweep actually resisted
  * gravity. A wall near an independently falling player
  * supplies no support. */
@@ -137,19 +156,9 @@ void body_support (
             s->contacts[s->count++] = limbs[j];
         }
     }
-    bool opposed = false;
-    for (size_t i = 0; i < s->count; i++)
-    {
-        for (size_t j = 0; j < i; j++)
-        {
-            Vec3 a = s->contacts[i].normal,
-                 b = s->contacts[j].normal;
-            opposed |= a.x * b.x + a.z * b.z < -.24f;
-        }
-    }
     s->kind =
         s->count > 1 ? SUPPORT_MULTIPLE : SUPPORT_BODY;
-    if (s->resisted_time > .16f && opposed &&
+    if (s->resisted_time > .16f && opposed_support(s) &&
         vlength(p->rig.body[PELVIS].angular_velocity) < 3 &&
         hypotf(p->velocity.x, p->velocity.z) < .20f)
     {

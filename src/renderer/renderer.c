@@ -5,6 +5,7 @@
 #include "../../include/log.h"
 #include "../../include/renderer.h"
 #include "framebuffer.h"
+#include "indirect.h"
 #include "material.h"
 #include "material_texture.h"
 #include "profile.h"
@@ -25,17 +26,23 @@ struct Renderer
 {
     GLuint program, post, sky, materials, shadow;
     GLuint shadow_sampler, raw_sampler;
+    GLuint optical_sampler;
     MaterialTextures maps;
+    IndirectField indirect;
     RenderConfig config;
     RenderProfile profile;
     Mat4 light_projection;
     Vec3 light_direction;
     GpuMesh meshes[MESH_COUNT];
     Framebuffer frame;
-    GLint model, view_projection, material, eye, colour,
-        diagnostic;
+    GLint model, normal_model, model_handedness,
+        view_projection, material, eye, colour, diagnostic;
     GLint forward, right, up, sky_scale, view_mode;
+    GLint scatter_fade, vertex_indirect, earth_cut;
     GLint post_view, post_ao, post_scale;
+    GLint post_camera, post_turn, post_travel;
+    CameraView previous_view;
+    bool optics_tracking;
 };
 
 void renderer_lighting (
@@ -60,10 +67,16 @@ RenderConfig renderer_defaults (
 {
     RenderConfig c = {.exposure = 1,
                       .shadow_distance = 48,
-                      .shadow_bias = .00012f,
+                      .shadow_bias = .000075f,
                       .shadow_size = 2048,
                       .ao_radius = .42f,
-                      .ao_strength = .50f};
+                      .ao_strength = .62f,
+                      .anisotropy = 1,
+                      .indirect = true,
+                      .scatter = true,
+                      .optics = {.lens = -.024f,
+                                 .vignette = .115f,
+                                 .grain = .009f}};
     renderer_lighting(&c, true);
     return c;
 }
@@ -79,7 +92,9 @@ const char *renderer_view_name (
                                  "metallic",
                                  "depth",
                                  "shadow",
-                                 "ao"};
+                                 "ao",
+                                 "indirect",
+                                 "detail"};
     return names[view];
 }
 
@@ -377,7 +392,7 @@ static bool bake_shadows (
         glViewport(0, 0, size, size);
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.1f, 1);
+        glPolygonOffset(1.f, 1);
         glClear(GL_DEPTH_BUFFER_BIT);
         glUseProgram(program);
         GLint model =
@@ -391,9 +406,13 @@ static bool bake_shadows (
         for (size_t i = 0; i < scene->count; i++)
         {
             const Object *object = &scene->objects[i];
-            const GpuMesh *mesh =
-                &r->meshes[scene_render_mesh(scene,
-                                             object)];
+            MeshKind kind =
+                scene_render_mesh(scene, object);
+            if (kind >= MESH_SCATTER && !r->config.scatter)
+            {
+                continue;
+            }
+            const GpuMesh *mesh = &r->meshes[kind];
             glUniformMatrix4fv(
                 model, 1, GL_FALSE, object->model.m
             );
@@ -453,8 +472,55 @@ static bool bake_shadows (
     return true;
 }
 
+static void material_filter (
+    const Renderer *r, float requested
+)
+{
+    bool supported = SDL_GL_ExtensionSupported(
+                         "GL_EXT_texture_filter_anisotropic"
+                     ) ||
+                     SDL_GL_ExtensionSupported(
+                         "GL_ARB_texture_filter_anisotropic"
+                     );
+    float amount = 1;
+    if (requested > 1 && supported)
+    {
+        float limit;
+        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY, &limit);
+        amount = fminf(requested, limit);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, r->materials);
+        glTexParameterf(GL_TEXTURE_2D_ARRAY,
+                        GL_TEXTURE_MAX_ANISOTROPY,
+                        amount);
+        glBindTexture(GL_TEXTURE_2D, r->maps.normal);
+        glTexParameterf(GL_TEXTURE_2D,
+                        GL_TEXTURE_MAX_ANISOTROPY,
+                        amount);
+        for (size_t i = 0; i < r->maps.count; i++)
+        {
+            if (r->maps.cache[i].texture)
+            {
+                glBindTexture(GL_TEXTURE_2D,
+                              r->maps.cache[i].texture);
+                glTexParameterf(GL_TEXTURE_2D,
+                                GL_TEXTURE_MAX_ANISOTROPY,
+                                amount);
+            }
+        }
+    }
+    bf_log(
+        "texture",
+        "Anisotropy %.1fx (requested %.1fx, supported=%d)",
+        amount,
+        requested,
+        supported
+    );
+}
+
 Renderer *renderer_create (
-    const Scene *scene, RenderConfig config
+    const Scene *scene,
+    const CollisionWorld *world,
+    RenderConfig config
 )
 {
     Renderer *r = calloc(1, sizeof(*r));
@@ -481,11 +547,22 @@ Renderer *renderer_create (
     r->view_mode =
         glGetUniformLocation(r->program, "render_view");
     r->model = glGetUniformLocation(r->program, "model");
+    r->normal_model =
+        glGetUniformLocation(r->program, "normal_model");
+    r->model_handedness =
+        glGetUniformLocation(r->program,
+                             "model_handedness");
     r->view_projection =
         glGetUniformLocation(r->program, "view_projection");
     r->material =
         glGetUniformLocation(r->program, "material");
     r->eye = glGetUniformLocation(r->program, "eye");
+    r->scatter_fade =
+        glGetUniformLocation(r->program, "scatter_fade");
+    r->earth_cut =
+        glGetUniformLocation(r->program, "earth_cut");
+    r->vertex_indirect =
+        glGetUniformLocation(r->program, "vertex_indirect");
     r->colour =
         glGetUniformLocation(r->program, "base_colour");
     r->diagnostic =
@@ -498,15 +575,32 @@ Renderer *renderer_create (
     r->sky_scale =
         glGetUniformLocation(r->program, "sky_scale");
     glGenVertexArrays(1, &r->sky);
+    bool used[MESH_COUNT] = {[MESH_CUBE] = true};
+    for (size_t i = 0; i < scene->count; i++)
+    {
+        used[scene_render_mesh(scene, &scene->objects[i])] =
+            true;
+    }
+    size_t mesh_bytes = 0;
     for (size_t i = 0; i < MESH_COUNT; i++)
     {
-        if (scene->meshes[i].index_count &&
-            !upload(&r->meshes[i], &scene->meshes[i]))
+        if (!used[i])
+        {
+            continue;
+        }
+        const Mesh *mesh = &scene->meshes[i];
+        if (mesh->index_count &&
+            !upload(&r->meshes[i], mesh))
         {
             renderer_destroy(r);
             return NULL;
         }
+        mesh_bytes += mesh->vertex_count * sizeof(Vertex) +
+                      mesh->index_count * sizeof(uint32_t);
     }
+    bf_log("resource",
+           "Indexed meshes estimated_bytes=%zu",
+           mesh_bytes);
     glDepthFunc(GL_LESS);
     r->light_direction = vnormal(config.sun_direction);
     bool lit = false;
@@ -524,8 +618,36 @@ Renderer *renderer_create (
             renderer_destroy(r);
             return NULL;
         }
+        material_filter(r, config.anisotropy);
+        if (config.indirect)
+        {
+            r->indirect = indirect_create(world);
+            if (!r->indirect.texture)
+            {
+                bf_log("warning",
+                       "Indirect field unavailable, using "
+                       "hemisphere lighting");
+            }
+        }
     }
     glUseProgram(r->program);
+    glUniform1i(
+        glGetUniformLocation(r->program, "ambient_field"), 9
+    );
+    glUniform1i(glGetUniformLocation(r->program,
+                                     "indirect_enabled"),
+                r->indirect.texture != 0);
+    glUniform3f(glGetUniformLocation(r->program,
+                                     "field_origin"),
+                r->indirect.origin.x,
+                r->indirect.origin.y,
+                r->indirect.origin.z);
+    glUniform3f(glGetUniformLocation(
+                    r->program, "field_inverse_extent"
+                ),
+                r->indirect.inverse_extent.x,
+                r->indirect.inverse_extent.y,
+                r->indirect.inverse_extent.z);
     glUniform1i(glGetUniformLocation(r->program,
                                      "material_atlas"),
                 0);
@@ -633,6 +755,45 @@ Renderer *renderer_create (
         glGetUniformLocation(r->post, "ao_enabled");
     r->post_scale =
         glGetUniformLocation(r->post, "projection_scale");
+    r->post_camera =
+        glGetUniformLocation(r->post, "camera_enabled");
+    r->post_turn =
+        glGetUniformLocation(r->post, "shutter_turn");
+    r->post_travel =
+        glGetUniformLocation(r->post, "shutter_travel");
+    if (config.optics.enabled)
+    {
+        GLint optics =
+            glGetUniformLocation(r->post,
+                                 "optical_response");
+        glUniform4f(optics,
+                    config.optics.lens,
+                    config.optics.vignette,
+                    config.optics.grain,
+                    config.optics.aberration);
+        glGenSamplers(1, &r->optical_sampler);
+        glSamplerParameteri(r->optical_sampler,
+                            GL_TEXTURE_MIN_FILTER,
+                            GL_LINEAR);
+        glSamplerParameteri(r->optical_sampler,
+                            GL_TEXTURE_MAG_FILTER,
+                            GL_LINEAR);
+        glSamplerParameteri(r->optical_sampler,
+                            GL_TEXTURE_WRAP_S,
+                            GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(r->optical_sampler,
+                            GL_TEXTURE_WRAP_T,
+                            GL_CLAMP_TO_EDGE);
+    }
+    bf_log("camera",
+           "Effects=%s lens=%.3f vignette=%.3f grain=%.3f "
+           "aberration=%.3f motion=%.3f",
+           config.optics.enabled ? "on" : "off",
+           config.optics.lens,
+           config.optics.vignette,
+           config.optics.grain,
+           config.optics.aberration,
+           config.optics.motion_blur);
     if (config.profile)
     {
         profile_create(&r->profile);
@@ -667,10 +828,12 @@ void renderer_destroy (
         return;
     }
     framebuffer_destroy(&r->frame);
+    indirect_destroy(&r->indirect);
     material_maps_destroy(&r->maps);
     profile_destroy(&r->profile);
     glDeleteSamplers(1, &r->raw_sampler);
     glDeleteSamplers(1, &r->shadow_sampler);
+    glDeleteSamplers(1, &r->optical_sampler);
     glDeleteTextures(1, &r->shadow);
     glDeleteTextures(1, &r->materials);
     for (size_t i = 0; i < MESH_COUNT; i++)
@@ -702,6 +865,7 @@ bool renderer_resize (
     }
     framebuffer_destroy(&r->frame);
     r->frame = next;
+    r->optics_tracking = false;
     return true;
 }
 
@@ -710,6 +874,35 @@ static void uniform_vec (
 )
 {
     glUniform3f(location, vector.x, vector.y, vector.z);
+}
+
+static void object_transform (
+    const Renderer *r, Mat4 model
+)
+{
+    Vec3 a = V3(model.m[0], model.m[1], model.m[2]);
+    Vec3 b = V3(model.m[4], model.m[5], model.m[6]);
+    Vec3 c = V3(model.m[8], model.m[9], model.m[10]);
+    Vec3 x = vcross(b, c), y = vcross(c, a),
+         z = vcross(a, b);
+    float determinant = vdot(a, x);
+    float inverse =
+        fabsf(determinant) > 1e-12f ? 1 / determinant : 1;
+    const float normals[] = {x.x * inverse,
+                             x.y * inverse,
+                             x.z * inverse,
+                             y.x * inverse,
+                             y.y * inverse,
+                             y.z * inverse,
+                             z.x * inverse,
+                             z.y * inverse,
+                             z.z * inverse};
+    glUniformMatrix4fv(r->model, 1, GL_FALSE, model.m);
+    glUniformMatrix3fv(
+        r->normal_model, 1, GL_FALSE, normals
+    );
+    glUniform1f(r->model_handedness,
+                determinant < 0 ? -1.f : 1.f);
 }
 
 /* Transform the six clip planes into local mesh space,
@@ -750,11 +943,64 @@ static void bind (
     glBindSampler(unit, sampler);
 }
 
+/* Image formation observes successive presented poses. It
+ * has no feedback into mouse-look, character motion or rig
+ * stabilisation. */
+static bool optical_motion (
+    Renderer *r,
+    CameraView view,
+    float dt,
+    bool active,
+    Vec3 forward,
+    Vec3 right,
+    Vec3 up
+)
+{
+    Vec3 turn = {0}, travel = {0};
+    if (active && r->optics_tracking &&
+        r->config.optics.motion_blur > 0 && dt > .0001f &&
+        dt < .1f)
+    {
+        CameraView previous = r->previous_view;
+        Vec3 direction =
+            camera_forward(previous.yaw, previous.pitch);
+        Vec3 delta = vsub(previous.eye, view.eye);
+        if (vdot(direction, forward) > .94f &&
+            vlength(delta) < .5f)
+        {
+            float shutter = fminf(1, (1.f / 120.f) / dt) *
+                            r->config.optics.motion_blur;
+            turn =
+                vscale(V3(vdot(direction, right),
+                          vdot(direction, up),
+                          vdot(camera_up(previous), right)),
+                       shutter);
+            travel = vscale(V3(vdot(delta, right),
+                               vdot(delta, up),
+                               vdot(delta, forward)),
+                            shutter);
+        }
+    }
+    bool moving = vdot(turn, turn) > .0003f * .0003f ||
+                  vdot(travel, travel) > .00065f * .00065f;
+    if (!moving)
+    {
+        turn = travel = V3(0, 0, 0);
+    }
+    uniform_vec(r->post_turn, turn);
+    uniform_vec(r->post_travel, travel);
+    r->previous_view = view;
+    r->optics_tracking = active;
+    return moving;
+}
+
 bool renderer_draw (
     Renderer *r,
     const Scene *scene,
     CameraView view,
-    bool diagnostic
+    float present_seconds,
+    bool diagnostic,
+    bool rig_view
 )
 {
     int width = r->frame.width, height = r->frame.height;
@@ -777,6 +1023,7 @@ bool renderer_draw (
     bind(0, GL_TEXTURE_2D_ARRAY, r->materials, 0);
     bind(1, GL_TEXTURE_2D, r->shadow, r->shadow_sampler);
     bind(2, GL_TEXTURE_2D, r->maps.normal, 0);
+    bind(9, GL_TEXTURE_3D, r->indirect.texture, 0);
     for (int i = 0; i < MAP_COUNT; i++)
     {
         if (r->maps.maps[i])
@@ -799,52 +1046,123 @@ bool renderer_draw (
     glEnable(GL_CULL_FACE);
     GLuint vao = 0;
     int material = -1;
-    for (size_t i = 0; i < scene->count; i++)
+    float fade_distance = 0;
+    bool vertex_probe = false, cut_earth = false;
+    /* The large ground and sky surfaces fill depth left by
+     * nearer props. */
+    for (unsigned pass = 0; pass < 2; pass++)
     {
-        const Object *object = &scene->objects[i];
-        MeshKind kind = scene_render_mesh(scene, object);
-        const GpuMesh *mesh = &r->meshes[kind];
-        if (!visible(mesh->bounds,
-                     mat_mul(vp, object->model)))
+        for (size_t i = 0; i < scene->count; i++)
         {
-            profile->culled++;
-            continue;
-        }
-        glUniformMatrix4fv(
-            r->model, 1, GL_FALSE, object->model.m
-        );
-        uniform_vec(r->colour, object->colour);
-        if (material != (int)object->material)
-        {
-            material = object->material;
-            glUniform1i(r->material, material);
-        }
-        if (vao != mesh->vao)
-        {
-            vao = mesh->vao;
-            glBindVertexArray(vao);
-        }
-        GLsizei indices = mesh->count;
-        if (kind == MESH_GRASS)
-        {
-            Vec3 centre = V3(object->model.m[12],
-                             object->model.m[13],
-                             object->model.m[14]);
-            float distance = fmaxf(
-                .1f, vdot(vsub(centre, view.eye), forward)
+            const Object *object = &scene->objects[i];
+            MeshKind kind =
+                scene_render_mesh(scene, object);
+            bool terrain = kind == MESH_TERRAIN ||
+                           (kind >= MESH_BANK_DISPLAY &&
+                            kind < MESH_SCATTER) ||
+                           kind == MESH_PLANE;
+            if (terrain != (pass == 1) ||
+                (kind >= MESH_SCATTER &&
+                 !r->config.scatter))
+            {
+                continue;
+            }
+            const GpuMesh *mesh = &r->meshes[kind];
+            float fade = kind < MESH_SCATTER ? 0
+                         : object->material == MAT_FOLIAGE
+                             ? 22
+                             : 17;
+            GLsizei indices = mesh->count;
+            if (fade > 0)
+            {
+                float dx =
+                    fmaxf(mesh->bounds.min.x - view.eye.x,
+                          view.eye.x - mesh->bounds.max.x);
+                float dz =
+                    fmaxf(mesh->bounds.min.z - view.eye.z,
+                          view.eye.z - mesh->bounds.max.z);
+                float distance =
+                    hypotf(fmaxf(dx, 0), fmaxf(dz, 0));
+                if (distance >= fade)
+                {
+                    profile->culled++;
+                    continue;
+                }
+                if (object->material == MAT_FOLIAGE)
+                {
+                    float layers = (1 - distance / fade) *
+                                   (SCATTER_BLADES - 1) /
+                                   SCATTER_TAPER;
+                    indices =
+                        (mesh->count / SCATTER_BLADES) *
+                        (int)fminf(SCATTER_BLADES,
+                                   1.f + floorf(layers));
+                }
+            }
+            if (!visible(mesh->bounds,
+                         mat_mul(vp, object->model)))
+            {
+                profile->culled++;
+                continue;
+            }
+            if (fade != fade_distance || vao == 0)
+            {
+                glUniform2f(r->scatter_fade,
+                            fade * SCATTER_TAPER,
+                            fade);
+                fade_distance = fade;
+            }
+            bool probe = kind == MESH_TERRAIN ||
+                         (kind >= MESH_BANK_DISPLAY &&
+                          kind < MESH_SCATTER) ||
+                         kind >= MESH_SCATTER;
+            if (probe != vertex_probe || vao == 0)
+            {
+                glUniform1i(r->vertex_indirect, probe);
+                vertex_probe = probe;
+            }
+            bool cut = kind >= MESH_TRENCH_DISPLAY &&
+                       kind < MESH_SCATTER;
+            if (cut != cut_earth || vao == 0)
+            {
+                glUniform1i(r->earth_cut, cut);
+                cut_earth = cut;
+            }
+            object_transform(r, object->model);
+            uniform_vec(r->colour, object->colour);
+            if (material != (int)object->material)
+            {
+                material = object->material;
+                glUniform1i(r->material, material);
+            }
+            if (vao != mesh->vao)
+            {
+                vao = mesh->vao;
+                glBindVertexArray(vao);
+            }
+            if (kind == MESH_GRASS)
+            {
+                Vec3 centre = V3(object->model.m[12],
+                                 object->model.m[13],
+                                 object->model.m[14]);
+                float distance =
+                    fmaxf(.1f,
+                          vdot(vsub(centre, view.eye),
+                               forward));
+                float pixels =
+                    .5f * height * projection.m[5] *
+                    fabsf(object->model.m[5]) / distance;
+                int blades = (int)clampf(
+                    ceilf(.43f * pixels), 4, GRASS_BLADES
+                );
+                indices =
+                    blades * (mesh->count / GRASS_BLADES);
+            }
+            glDrawElements(
+                GL_TRIANGLES, indices, GL_UNSIGNED_INT, NULL
             );
-            float pixels = .5f * height * projection.m[5] *
-                           fabsf(object->model.m[5]) /
-                           distance;
-            int blades = (int)clampf(ceilf(.43f * pixels),
-                                     4,
-                                     GRASS_BLADES);
-            indices = blades * (mesh->count / GRASS_BLADES);
+            profile->draws++;
         }
-        glDrawElements(
-            GL_TRIANGLES, indices, GL_UNSIGNED_INT, NULL
-        );
-        profile->draws++;
     }
     /* Shade the sky only at pixels still at the far depth.
      */
@@ -863,10 +1181,23 @@ bool renderer_draw (
     glUseProgram(r->post);
     glUniform1i(r->post_view, r->config.view);
     glUniform1i(r->post_ao, r->config.ao);
+    bool optics = r->config.optics.enabled && !diagnostic &&
+                  !rig_view && r->config.view == VIEW_FINAL;
+    glUniform1i(r->post_camera, optics);
+    bool blur = optical_motion(
+        r, view, present_seconds, optics, forward, right, up
+    );
     glUniform2f(r->post_scale,
                 projection.m[0],
                 projection.m[5]);
-    bind(0, GL_TEXTURE_2D, r->frame.colour, 0);
+    bool resample =
+        optics &&
+        (r->config.optics.lens != 0 ||
+         r->config.optics.aberration != 0 || blur);
+    bind(0,
+         GL_TEXTURE_2D,
+         r->frame.colour,
+         resample ? r->optical_sampler : 0);
     bind(1, GL_TEXTURE_2D, r->frame.depth, 0);
     bind(2, GL_TEXTURE_2D, r->shadow, r->raw_sampler);
     glBindVertexArray(r->sky);

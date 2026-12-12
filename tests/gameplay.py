@@ -69,6 +69,8 @@ RUN = """\
 78 quit
 """
 
+# Route timings include the project's 4 m/s sprint, including
+# the run-up before obstacles. Post-vault sample spacings stay fixed.
 JUNCTION = """\
 0 key W down
 141 key W up
@@ -76,8 +78,8 @@ JUNCTION = """\
 145 key V up
 194 key Left_Shift down
 194 key W down
-279 key W up
-279 key Left_Shift up
+299 key W up
+299 key Left_Shift up
 """
 
 EAST = JUNCTION + """\
@@ -86,35 +88,35 @@ EAST = JUNCTION + """\
 344 sample east-branch
 345 key W down
 345 key Left_Shift down
-467 key F3 down
-468 key F3 up
-483 sample ramp-rig
-484 key F3 down
-485 key F3 up
-554 key W up
-554 key Left_Shift up
-629 sample open-ground
-630 mouse -524 75
-651 key W down
-651 key Left_Shift down
-770 key W up
-770 key Left_Shift up
-771 mouse 524 0
-791 sample crater-edge
-793 mouse -1048 0
-812 key W down
-812 key Left_Shift down
-965 key W up
-965 key Left_Shift up
-997 sample above-trench
-998 mouse -524 0
-1020 key W down
-1020 key Left_Shift down
-1125 key W up
-1125 key Left_Shift up
-1140 sample falling
-1180 sample landed
-1182 quit
+496 key F3 down
+498 key F3 up
+516 sample ramp-rig
+517 key F3 down
+519 key F3 up
+604 key W up
+604 key Left_Shift up
+679 sample open-ground
+680 mouse -524 75
+701 key W down
+701 key Left_Shift down
+849 key W up
+849 key Left_Shift up
+849 mouse 524 0
+869 sample crater-edge
+871 mouse -1048 0
+890 key W down
+890 key Left_Shift down
+1080 key W up
+1080 key Left_Shift up
+1111 sample above-trench
+1112 mouse -524 0
+1134 key W down
+1134 key Left_Shift down
+1264 key W up
+1264 key Left_Shift up
+1279 sample falling
+1319 sample landed
+1321 quit
 """
 
 WEST = JUNCTION + """\
@@ -171,60 +173,60 @@ TALL_RUN = JUNCTION + """\
 320 mouse -524 65
 344 key W down
 344 key Left_Shift down
-470 sample tall-run-approach
-471 key V down
-472 key V up
-482 sample tall-run-load
-488 sample tall-run-transfer
-494 sample tall-run-crossing
-495 sample tall-run-peak
-508 sample tall-run-descent
-519 sample tall-run-landing
-525 sample tall-run-exit
-532 key W up
-532 key Left_Shift up
-538 quit
+504 sample tall-run-approach
+505 key V down
+506 key V up
+516 sample tall-run-load
+522 sample tall-run-transfer
+528 sample tall-run-crossing
+529 sample tall-run-peak
+542 sample tall-run-descent
+553 sample tall-run-landing
+559 sample tall-run-exit
+566 key W up
+566 key Left_Shift up
+572 quit
 """
 
 VAULT_CLEARANCE = JUNCTION + """\
 320 mouse -524 65
 344 key W down
 344 key Left_Shift down
-508 key W up
-508 key Left_Shift up
-522 mouse -85 0
-526 sample clearance-approach
-527 key V down
-528 key V up
-530 mouse 710 -300
-530 key D down
-538 mouse -1610 600
-538 key D up
-538 key S down
-549 mouse 900 -300
-549 key S up
-550 sample clearance-transfer
-600 sample clearance-settled
-623 sample clearance-recovering
-624 key A down
-654 sample clearance-walk-away
-655 quit
+546 key W up
+546 key Left_Shift up
+560 mouse -85 0
+564 sample clearance-approach
+565 key V down
+566 key V up
+568 mouse 710 -300
+568 key D down
+576 mouse -1610 600
+576 key D up
+576 key S down
+587 mouse 900 -300
+587 key S up
+588 sample clearance-transfer
+638 sample clearance-settled
+661 sample clearance-recovering
+662 key A down
+692 sample clearance-walk-away
+693 quit
 """
 
 
 MOVING_VAULT = """\
 0 key W down
 0 key Left_Shift down
-52 sample approach
-53 key V down
-54 key V up
-60 sample vault-takeoff
-65 sample vault-early
-71 sample vault-middle
-98 sample recovery
-112 key W up
-112 key Left_Shift up
-121 quit
+64 sample approach
+65 key V down
+66 key V up
+72 sample vault-takeoff
+77 sample vault-early
+83 sample vault-middle
+110 sample recovery
+124 key W up
+124 key Left_Shift up
+133 quit
 """
 
 TURN = """\
@@ -240,37 +242,39 @@ TURN = """\
 89 quit
 """
 
+# The 1.0 radian input limit at milestone entry produces a wider lean.
+# Allow 0.8 seconds for its damped return before measuring the centre.
 RIG = """\
 0 resize 960 540
 2 sample rig-start
 4 key Q down
 50 sample rig-left
 51 key Q up
-90 sample rig-neutral
-91 key E down
-133 sample rig-right
-134 key E up
-155 mouse 0 62
-180 sample rig-look
-184 key W down
-221 sample rig-walk
-222 key Left_Shift down
-248 sample rig-run
-249 key Left_Shift up
-249 key W up
-278 key C down
-279 key C up
-325 sample rig-crouch
-326 key Z down
-327 key Z up
-383 sample rig-prone
-384 key W down
-429 sample rig-crawl
-430 key W up
-431 key F3 down
-432 key F3 up
-459 sample rig-first-person
-462 quit
+99 sample rig-neutral
+100 key E down
+142 sample rig-right
+143 key E up
+164 mouse 0 62
+189 sample rig-look
+193 key W down
+230 sample rig-walk
+231 key Left_Shift down
+257 sample rig-run
+258 key Left_Shift up
+258 key W up
+287 key C down
+288 key C up
+334 sample rig-crouch
+335 key Z down
+336 key Z up
+392 sample rig-prone
+393 key W down
+438 sample rig-crawl
+439 key W up
+440 key F3 down
+441 key F3 up
+468 sample rig-first-person
+471 quit
 """
 
 LAYERS = """\

@@ -1,4 +1,4 @@
-#include "../../include/scene.h"
+#include "environment.h"
 #include <math.h>
 
 static bool place (
@@ -166,33 +166,145 @@ static float bank_height (
            .083f * expf(-rut * rut * 18) - .018f;
 }
 
-static bool bank_mesh (
-    Mesh *m
+/* Broken ridge shoulders and narrow runoff cuts fade out at
+ * the stores, where the render surface meets the solid
+ * deck. */
+static float bank_display_height (
+    float x, float z
 )
 {
-    enum
+    float natural = clampf((-z - 3) * .21f, 0, 1);
+    natural = fmaxf(natural,
+                    clampf((fabsf(x) - 4.5f) * .42f, 0, 1));
+    float planks = fmaxf(fabsf(x - 4.8f) * .52f,
+                         fabsf(z - 1.6f) * 1.15f);
+    natural *= clampf((planks - .72f) * 2.5f, 0, 1);
+    float channel = fabsf(x - 4.4f - .83f * sinf(z * .54f) -
+                          .31f * sinf(1.6f * z));
+    float shoulder = sinf(.47f * x + .72f * sinf(z * .67f));
+    float bank = expf(-.105f * (z + 9.3f) * (z + 9.3f));
+    float broken =
+        .11f * sinf(1.9f * x + .8f * sinf(2.1f * z)) *
+            sinf(2.2f * z - .51f * x) +
+        .028f * sinf(5.1f * x + 2.4f * z);
+    return bank_height(x, z) +
+           natural *
+               clampf(.31f * bank * shoulder + broken -
+                          .21f *
+                              expf(-channel * channel *
+                                   4.3f) *
+                              bank,
+                      -.14f,
+                      .19f);
+}
+
+enum
+{
+    BANK_SIDE = 121,
+    BANK_DISPLAY_SIDE = 81,
+    BANK_TILES = 4,
+    BANK_TILE_SIDE = (BANK_DISPLAY_SIDE - 1) / BANK_TILES +
+        1
+};
+_Static_assert(
+    BANK_TILES *BANK_TILES ==
+        MESH_DISTANT_BANK - MESH_BANK_DISPLAY,
+    "Terrain mesh range must match the tile grid"
+);
+static const float BANK_STEP = .35f;
+static const float DISPLAY_STEP = .525f;
+
+/* Match the triangles used by the indexed display mesh. */
+static float scatter_height (
+    float x, float z
+)
+{
+    float u = (x + 21) / DISPLAY_STEP,
+          v = (z + 74 * BANK_STEP) / DISPLAY_STEP;
+    float a = floorf(u), b = floorf(v);
+    float tx = u - a, tz = v - b;
+    float px = a * DISPLAY_STEP - 21,
+          pz = b * DISPLAY_STEP - 74 * BANK_STEP;
+    float right =
+        bank_display_height(px + DISPLAY_STEP, pz);
+    float back = bank_display_height(px, pz + DISPLAY_STEP);
+    if (tx + tz <= 1)
     {
-        N = 121
-    };
-    if (!mesh_allocate(m, N * N, 6 * (N - 1) * (N - 1)))
+        return (1 - tx - tz) * bank_display_height(px, pz) +
+               tx * right + tz * back;
+    }
+    return (tx + tz - 1) *
+               bank_display_height(px + DISPLAY_STEP,
+                                   pz + DISPLAY_STEP) +
+           (1 - tz) * right + (1 - tx) * back;
+}
+
+static float distant_height (
+    float x, float z
+)
+{
+    float distance = fmaxf(0, -z - 74 * BANK_STEP);
+    float amount = clampf(distance / 12.f, 0, 1);
+    float radius = 21 * (1 + .055f * distance / 1.8f);
+    float side =
+        clampf((fabsf(x) / radius - .63f) * 2.7f, 0, 1);
+    float far_edge = clampf((distance - 45) / 11, 0, 1);
+    float hills =
+        .9f + 1.3f * sinf(.15f * x + .07f * z) +
+        .80f * sinf(.31f * x - .139f * z) +
+        1.6f * sinf(.15f * z + .38f * sinf(.28f * x)) -
+        5.2f * side * side - 4.3f * far_edge * far_edge;
+    return mixf(bank_display_height(clampf(x, -21, 21),
+                                    -74 * BANK_STEP),
+                hills,
+                amount);
+}
+
+static bool landscape_mesh (
+    Mesh *m,
+    GroundHeight height,
+    unsigned tile_x,
+    unsigned tile_z
+)
+{
+    bool physical = height == bank_height;
+    bool distant = height == distant_height;
+    const unsigned side = physical  ? BANK_SIDE
+                          : distant ? BANK_DISPLAY_SIDE
+                                    : BANK_TILE_SIDE;
+    const unsigned rows = distant ? 32 : side;
+    const float step = physical ? BANK_STEP : DISPLAY_STEP;
+    const unsigned x0 = tile_x * (BANK_TILE_SIDE - 1);
+    const unsigned z0 = tile_z * (BANK_TILE_SIDE - 1);
+    if (!mesh_allocate(m,
+                       rows * side,
+                       6 * (rows - 1) * (side - 1)))
     {
         return false;
     }
     size_t index = 0;
-    for (unsigned z = 0; z < N; z++)
+    for (unsigned z = 0; z < rows; z++)
     {
-        for (unsigned x = 0; x < N; x++)
+        for (unsigned x = 0; x < side; x++)
         {
-            float px = (x - 60.f) * .35f,
-                  pz = (z - 74.f) * .35f,
-                  y = bank_height(px, pz);
+            float stretch =
+                distant ? 1 + .055f * (rows - 1 - z) : 1;
+            float px =
+                physical ? (x - 60.f) * BANK_STEP
+                         : ((x0 + x) * step - 21) * stretch;
+            float pz = physical
+                           ? (z - 74.f) * BANK_STEP
+                           : (distant ? (z - 31.f) * 1.8f
+                                      : (z0 + z) * step) -
+                                 74 * BANK_STEP;
+            float y = height(px, pz);
             Vec3 normal =
-                vnormal(V3(bank_height(px - .04f, pz) -
-                               bank_height(px + .04f, pz),
+                vnormal(V3(height(px - .04f, pz) -
+                               height(px + .04f, pz),
                            .08f,
-                           bank_height(px, pz - .04f) -
-                               bank_height(px, pz + .04f)));
-            unsigned a = z * N + x;
+                           height(px, pz - .04f) -
+                               height(px, pz + .04f)));
+            unsigned a = z * side + x;
             float green = clampf((y - .08f) * .95f, 0, 1);
             m->vertices[a] = (Vertex){
                 .position = V3(px, y, pz),
@@ -202,14 +314,14 @@ static bool bank_mesh (
                 .tint = vmix(V3(.43f, .34f, .263f),
                              V3(.39f, .393f, .242f),
                              green)};
-            if (x + 1 < N && z + 1 < N)
+            if (x + 1 < side && z + 1 < rows)
             {
                 const unsigned face[] = {a,
-                                         a + N,
+                                         a + side,
                                          a + 1,
                                          a + 1,
-                                         a + N,
-                                         a + N + 1};
+                                         a + side,
+                                         a + side + 1};
                 for (int i = 0; i < 6; i++)
                 {
                     m->indices[index++] = face[i];
@@ -228,12 +340,47 @@ static float random_fraction (
     return (*state >> 8) / 16777216.f;
 }
 
+static bool display_bank (
+    Scene *s
+)
+{
+    for (unsigned z = 0; z < BANK_TILES; z++)
+    {
+        for (unsigned x = 0; x < BANK_TILES; x++)
+        {
+            MeshKind mesh = (MeshKind)(MESH_BANK_DISPLAY +
+                                       z * BANK_TILES + x);
+            if (!landscape_mesh(&s->meshes[mesh],
+                                bank_display_height,
+                                x,
+                                z) ||
+                (mesh != MESH_BANK_DISPLAY &&
+                 !scene_add(s,
+                            (Object){mat_identity(),
+                                     V3(1, 1, 1),
+                                     mesh,
+                                     MAT_MUD,
+                                     false})))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool scene_weathered (
     Scene *s
 )
 {
     if (!scene_benchmark(s) || !scene_detail_meshes(s) ||
-        !bank_mesh(&s->meshes[MESH_TERRAIN]))
+        !landscape_mesh(
+            &s->meshes[MESH_TERRAIN], bank_height, 0, 0
+        ) ||
+        !landscape_mesh(&s->meshes[MESH_DISTANT_BANK],
+                        distant_height,
+                        0,
+                        0))
     {
         return false;
     }
@@ -243,39 +390,6 @@ bool scene_weathered (
                              MAT_MUD,
                              true};
     uint32_t seed = 593;
-    for (int i = 0; i < 320; i++)
-    {
-        float x = (random_fraction(&seed) - .5f) * 37,
-              z = -15 + random_fraction(&seed) * 22;
-        if ((fabsf(x) < 3.9f && z > -4) ||
-            (z > 0 && fabsf(x) < 4.9f))
-        {
-            continue;
-        }
-        float h = .18f + .66f * random_fraction(&seed);
-        Mat4 model = mat_mul(
-            mat_translate(
-                V3(x, bank_height(x, z) - .04f, z)
-            ),
-            mat_mul(mat_rotation(
-                        V3(0, 1, 0),
-                        6.28f * random_fraction(&seed)
-                    ),
-                    mat_scale(V3(h * 1.8f, h, h * 1.8f)))
-        );
-        if (!scene_add(s,
-                       (Object){
-                           model,
-                           vmix(V3(.33f, .36f, .18f),
-                                V3(.57f, .51f, .27f),
-                                random_fraction(&seed)),
-                           MESH_GRASS,
-                           MAT_FOLIAGE,
-                           false}))
-        {
-            return false;
-        }
-    }
     /* The timber case has separate face boards, battens and
      * nail heads in its own frame. Its original box remains
      * the solid. */
@@ -288,8 +402,12 @@ bool scene_weathered (
             V3((i - 2.5f) * .20f, .003f * sinf(i), .465f);
         Mat4 board = mat_mul(
             crate,
-            mat_mul(mat_translate(centre),
-                    mat_scale(V3(.195f, .89f, .032f)))
+            mat_mul(
+                mat_translate(centre),
+                mat_scale(V3(.188f + .011f * sinf(4 * i),
+                             .885f + .018f * cosf(7 * i),
+                             .034f + .006f * sinf(5 * i)))
+            )
         );
         if (!scene_add(
                 s,
@@ -359,5 +477,12 @@ bool scene_weathered (
             return false;
         }
     }
-    return true;
+    return display_bank(s) &&
+           scene_add(s,
+                     (Object){mat_identity(),
+                              V3(1, 1, 1),
+                              MESH_DISTANT_BANK,
+                              MAT_EARTH,
+                              false}) &&
+           environment_scatter(s, scatter_height);
 }

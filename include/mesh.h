@@ -34,15 +34,24 @@ typedef enum
     MESH_SACK,
     MESH_SACK_SLACK,
     MESH_GRASS,
-    MESH_COUNT
+    MESH_WORN_STONE,
+    MESH_WORN_METAL,
+    MESH_SACK_LOOSE,
+    MESH_BANK_DISPLAY,
+    MESH_DISTANT_BANK = MESH_BANK_DISPLAY + 16,
+    MESH_TRENCH_DISPLAY,
+    MESH_SCATTER = MESH_TRENCH_DISPLAY + 25,
+    MESH_COUNT = MESH_SCATTER + 48
 } MeshKind;
 
 /* The grass index buffer is ordered in complete, spatially
  * distributed blades for screen-space detail selection. */
 enum
 {
-    GRASS_BLADES = 24
+    GRASS_BLADES = 24,
+    SCATTER_BLADES = 7
 };
+#define SCATTER_TAPER .61f
 
 /* Meshes own their arrays. Imported indices reference the
  * copied vertices. */

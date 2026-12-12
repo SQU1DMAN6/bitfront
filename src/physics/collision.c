@@ -643,3 +643,216 @@ size_t collision_manifold (
     }
     return query.normal_count;
 }
+
+static float distance_squared (
+    Vec3 a, Vec3 b
+)
+{
+    Vec3 delta = vsub(a, b);
+    return vdot(delta, delta);
+}
+
+static float point_edge_distance (
+    Vec3 point, Vec3 a, Vec3 b
+)
+{
+    Vec3 edge = vsub(b, a);
+    float t = clampf(vdot(vsub(point, a), edge) /
+                         fmaxf(vdot(edge, edge), 1e-12f),
+                     0,
+                     1);
+    return distance_squared(point,
+                            vadd(a, vscale(edge, t)));
+}
+
+static float edge_distance (
+    Vec3 a, Vec3 b, Vec3 c, Vec3 d
+)
+{
+    Vec3 u = vsub(b, a), v = vsub(d, c), w = vsub(a, c);
+    float uu = vdot(u, u), uv = vdot(u, v), vv = vdot(v, v);
+    float uw = vdot(u, w), vw = vdot(v, w);
+    float denominator = uu * vv - uv * uv;
+    if (denominator > 1e-12f)
+    {
+        float s = (uv * vw - vv * uw) / denominator;
+        float t = (uu * vw - uv * uw) / denominator;
+        if (s >= 0 && s <= 1 && t >= 0 && t <= 1)
+        {
+            return distance_squared(vadd(a, vscale(u, s)),
+                                    vadd(c, vscale(v, t)));
+        }
+    }
+    return fminf(fminf(point_edge_distance(a, c, d),
+                       point_edge_distance(b, c, d)),
+                 fminf(point_edge_distance(c, a, b),
+                       point_edge_distance(d, a, b)));
+}
+
+static bool near_triangle_plane (
+    Vec3 point, Triangle tri, Vec3 normal, float radius
+)
+{
+    float gap = vdot(vsub(point, tri.a), normal);
+    if (fabsf(gap) >= radius)
+    {
+        return false;
+    }
+    const Vec3 corners[] = {tri.a, tri.b, tri.c};
+    for (unsigned i = 0; i < 3; i++)
+    {
+        Vec3 start = corners[i];
+        Vec3 edge = vsub(corners[(i + 1) % 3], start);
+        if (vdot(vcross(edge, vsub(point, start)), normal) <
+            0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct
+{
+    Vec3 a, b, direction;
+    float radius, length, floor_skin;
+    Vec3 *normal;
+    Bounds bounds;
+} CapsuleQuery;
+
+static bool capsule_triangle (
+    const CapsuleQuery *q, Triangle tri, Vec3 normal
+)
+{
+    RayHit crossing;
+    float squared = q->radius * q->radius;
+    return (q->length > 1e-6f && ray_triangle(q->a,
+                                              q->direction,
+                                              tri,
+                                              q->length,
+                                              &crossing)) ||
+           near_triangle_plane(
+               q->a, tri, normal, q->radius
+           ) ||
+           near_triangle_plane(
+               q->b, tri, normal, q->radius
+           ) ||
+           edge_distance(q->a, q->b, tri.a, tri.b) <
+               squared ||
+           edge_distance(q->a, q->b, tri.b, tri.c) <
+               squared ||
+           edge_distance(q->a, q->b, tri.c, tri.a) <
+               squared;
+}
+
+static void capsule_normal (
+    const CapsuleQuery *q, Vec3 point, Vec3 normal
+)
+{
+    if (q->normal != NULL)
+    {
+        Vec3 centre = vmix(q->a, q->b, .5f);
+        *q->normal = vdot(vsub(centre, point), normal) < 0
+                         ? vscale(normal, -1)
+                         : normal;
+    }
+}
+
+static bool capsule_node (
+    const CollisionWorld *world,
+    size_t index,
+    const CapsuleQuery *q
+)
+{
+    const Node *node = &world->nodes[index];
+    if (!bounds_overlap(node->bounds, q->bounds))
+    {
+        return false;
+    }
+    if (!node->count)
+    {
+        return capsule_node(world, node->left, q) ||
+               capsule_node(world, node->right, q);
+    }
+    for (size_t i = node->first;
+         i < node->first + node->count;
+         i++)
+    {
+        const Face *face = &world->faces[i];
+        if (!bounds_overlap(face->bounds, q->bounds))
+        {
+            continue;
+        }
+        Triangle tri = face->points;
+        Vec3 normal = vnormal(vcross(vsub(tri.b, tri.a),
+                                     vsub(tri.c, tri.a)));
+        if (normal.y >= .64f &&
+            face->bounds.min.y < q->floor_skin)
+        {
+            Vec3 corners[] = {tri.a, tri.b, tri.c},
+                 above[6];
+            size_t count = clip_plane(
+                corners, 3, above, q->floor_skin, true
+            );
+            for (size_t j = 2; j < count; j++)
+            {
+                if (capsule_triangle(q,
+                                     (Triangle){
+                                         above[0],
+                                         above[j - 1],
+                                         above[j]},
+                                     normal))
+                {
+                    capsule_normal(q, tri.a, normal);
+                    return true;
+                }
+            }
+        }
+        else if (capsule_triangle(q, tri, normal))
+        {
+            capsule_normal(q, tri.a, normal);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool collision_capsule_contact (
+    const CollisionWorld *world,
+    Vec3 a,
+    Vec3 b,
+    float radius,
+    float floor_skin,
+    Vec3 *normal
+)
+{
+    Bounds bounds =
+        bounds_include(bounds_include(bounds_empty(), a),
+                       b);
+    Vec3 pad = V3(radius, radius, radius);
+    Vec3 axis = vsub(b, a);
+    CapsuleQuery query = {
+        .a = a,
+        .b = b,
+        .direction = vnormal(axis),
+        .length = vlength(axis),
+        .radius = radius,
+        .floor_skin = floor_skin,
+        .normal = normal,
+        .bounds = {vsub(bounds.min, pad),
+                   vadd(bounds.max, pad)}};
+    return capsule_node(world, 0, &query);
+}
+
+bool collision_capsule (
+    const CollisionWorld *world,
+    Vec3 a,
+    Vec3 b,
+    float radius,
+    float floor_skin
+)
+{
+    return collision_capsule_contact(
+        world, a, b, radius, floor_skin, NULL
+    );
+}

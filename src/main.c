@@ -27,9 +27,15 @@ static void usage (
         "bodies,joints,axes,colliders,com,contacts\n"
         "--view "
         "final|albedo|normals|roughness|metallic|depth|"
-        "shadow|ao\n"
+        "shadow|ao|indirect|detail\n"
         "--profile on|off|sync --ssao on|off --ao-radius M "
         "--ao-strength VALUE\n"
+        "--indirect on|off --scatter on|off --anisotropy "
+        "VALUE\n"
+        "--camera-effects on|off --lens VALUE --vignette "
+        "VALUE\n"
+        "--grain VALUE --aberration VALUE --motion-blur "
+        "VALUE\n"
         "--lighting overcast|sun --fog-density VALUE "
         "--fog-colour R,G,B\n"
         "--exposure VALUE --sun-intensity VALUE "
@@ -85,6 +91,12 @@ static bool render_option (
         float *target, low, high;
     } ranges[] = {
         {"--fog-density", &r->fog_density, 0, .3f},
+        {"--anisotropy", &r->anisotropy, 1, 16},
+        {"--lens", &r->optics.lens, -.075f, .075f},
+        {"--vignette", &r->optics.vignette, 0, .27f},
+        {"--grain", &r->optics.grain, 0, .035f},
+        {"--aberration", &r->optics.aberration, 0, .012f},
+        {"--motion-blur", &r->optics.motion_blur, 0, 1},
         {"--ao-radius", &r->ao_radius, .05f, 3},
         {"--ao-strength", &r->ao_strength, 0, 2},
         {"--sun-intensity", &r->sun_intensity, 0, 20},
@@ -171,6 +183,9 @@ static bool render_option (
         }
     }
     if (strcmp(argument, "--ssao") == 0 ||
+        strcmp(argument, "--indirect") == 0 ||
+        strcmp(argument, "--scatter") == 0 ||
+        strcmp(argument, "--camera-effects") == 0 ||
         strcmp(argument, "--profile") == 0)
     {
         if (strcmp(value, "on") != 0 &&
@@ -178,11 +193,28 @@ static bool render_option (
         {
             return false;
         }
-        bool *setting = strcmp(argument, "--ssao") == 0
-                            ? &r->ao
-                            : &r->profile;
-        *setting = strcmp(value, "on") == 0;
-        return true;
+        const struct
+        {
+            const char *flag;
+            bool *setting;
+        } toggles[] = {
+            {"--ssao", &r->ao},
+            {"--indirect", &r->indirect},
+            {"--scatter", &r->scatter},
+            {"--camera-effects", &r->optics.enabled},
+            {"--profile", &r->profile}};
+        for (size_t i = 0;
+             i < sizeof toggles / sizeof *toggles;
+             i++)
+        {
+            if (strcmp(argument, toggles[i].flag) == 0)
+            {
+                *toggles[i].setting =
+                    strcmp(value, "on") == 0;
+                return true;
+            }
+        }
+        return false;
     }
     if (strcmp(argument, "--view") == 0)
     {

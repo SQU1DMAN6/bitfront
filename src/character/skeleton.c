@@ -588,7 +588,8 @@ void rig_init (
                  .stride_target = 1,
                  .stride_weight = 1,
                  .stride_weight_target = 1,
-                 .hand_side = -1};
+                 .hand_side = -1,
+                 .support_origin = intent.support};
     rig->support_y =
         intent.support.y + pelvis_height(intent);
     for (int i = 0; i < RIG_BODY_COUNT; i++)
@@ -648,6 +649,7 @@ void rig_update (
     float dt
 )
 {
+    rig->support_origin = intent.support;
     rig->vault_style = intent.vault.style;
     rig_gait(rig, world, intent, dt);
     float contact = fmaxf(rig->foot[0].contact_force,
@@ -815,6 +817,190 @@ void rig_update (
     }
     rig_leg_contacts(rig, world, dt);
     measurements(rig);
+}
+
+static void capsule_ends (
+    const RigBody *body,
+    const RigSegment *segment,
+    Vec3 *a,
+    Vec3 *b
+)
+{
+    Vec3 axis = vscale(quat_rotate(body->orientation,
+                                   segment->axis),
+                       segment->half_length);
+    *a = vsub(body->position, axis);
+    *b = vadd(body->position, axis);
+}
+
+static bool rig_low_blocked_parts (
+    const Rig *rig,
+    const CollisionWorld *world,
+    Vec3 support,
+    int first,
+    int end,
+    Vec3 *normal
+)
+{
+    Vec3 travel = vsub(support, rig->support_origin);
+    for (int i = first; i < end; i++)
+    {
+        Vec3 a, b;
+        capsule_ends(&rig->body[i], &segments[i], &a, &b);
+        if (collision_capsule_contact(world,
+                                      vadd(a, travel),
+                                      vadd(b, travel),
+                                      segments[i].radius -
+                                          .006f,
+                                      support.y + .08f,
+                                      normal))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rig_low_blocked (
+    const Rig *rig,
+    const CollisionWorld *world,
+    Vec3 support,
+    Vec3 *normal
+)
+{
+    return rig_low_blocked_parts(
+        rig, world, support, PELVIS, RIG_BODY_COUNT, normal
+    );
+}
+
+bool rig_low_core_blocked (
+    const Rig *rig,
+    const CollisionWorld *world,
+    Vec3 support,
+    Vec3 *normal
+)
+{
+    return rig_low_blocked_parts(
+        rig, world, support, PELVIS, HEAD + 1, normal
+    );
+}
+
+bool rig_low_sweep (
+    const Rig *before,
+    const Rig *rig,
+    const CollisionWorld *world
+)
+{
+    float floor = fmaxf(before->support_origin.y,
+                        rig->support_origin.y) +
+                  .08f;
+    for (int i = 0; i < RIG_BODY_COUNT; i++)
+    {
+        Vec3 a, b, c, d;
+        capsule_ends(
+            &before->body[i], &segments[i], &a, &b
+        );
+        capsule_ends(&rig->body[i], &segments[i], &c, &d);
+        float radius = segments[i].radius - .006f;
+        if (collision_capsule(world, c, d, radius, floor) ||
+            collision_capsule(world,
+                              vmix(a, c, .5f),
+                              vmix(b, d, .5f),
+                              radius,
+                              floor))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void place_chain (
+    Rig *rig, int first
+)
+{
+    for (int i = first; i < RIG_BODY_COUNT; i++)
+    {
+        place_body(rig, (RigPart)i);
+    }
+}
+
+bool rig_limit_low_pose (
+    Rig *rig,
+    const Rig *before,
+    const CollisionWorld *world,
+    float dt
+)
+{
+    if (!rig_low_sweep(before, rig, world))
+    {
+        return false;
+    }
+
+    /* The locomotion sweep already cleared root transport.
+     * Start from that supported configuration and admit
+     * motor movement joint by joint. A blocked chain does
+     * not stop translation, gravity, or the other limbs. */
+    RigBody proposed[RIG_BODY_COUNT];
+    for (int i = 0; i < RIG_BODY_COUNT; i++)
+    {
+        proposed[i] = rig->body[i];
+        rig->body[i].local = before->body[i].local;
+    }
+    place_chain(rig, 0);
+    if (rig_low_blocked(
+            rig, world, rig->support_origin, NULL
+        ))
+    {
+        rig->support_y = before->support_y +
+                         rig->support_origin.y -
+                         before->support_origin.y;
+        rig->support_speed = 0;
+        rig->body[PELVIS].joint.y = rig->support_y;
+        place_chain(rig, 0);
+    }
+    for (int i = 0; i < RIG_BODY_COUNT; i++)
+    {
+        RigBody *body = &rig->body[i];
+        Quat start = body->local;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            float amount = attempt == 0 ? .5f : 1;
+            body->local = quat_blend(start,
+                                     proposed[i].local,
+                                     amount);
+            place_chain(rig, i);
+            if (rig_low_blocked(
+                    rig, world, rig->support_origin, NULL
+                ))
+            {
+                body->local =
+                    attempt == 0
+                        ? start
+                        : quat_blend(start,
+                                     proposed[i].local,
+                                     .5f);
+                body->joint_velocity = V3(0, 0, 0);
+                place_chain(rig, i);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < RIG_BODY_COUNT; i++)
+    {
+        RigBody *body = &rig->body[i];
+        body->velocity =
+            vscale(vsub(body->position,
+                        before->body[i].position),
+                   1 / dt);
+        body->angular_velocity =
+            vscale(quat_error(body->orientation,
+                              before->body[i].orientation),
+                   1 / dt);
+    }
+    rig_leg_contacts(rig, world, dt);
+    measurements(rig);
+    return true;
 }
 
 Vec3 rig_motor (

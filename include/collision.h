@@ -83,4 +83,19 @@ bool collision_span (const CollisionWorld *world,
                      float bottom,
                      float top);
 
+/* Capsule overlap. Walkable surfaces below floor_skin are
+ * allowed to provide support to a low posture. */
+bool collision_capsule (const CollisionWorld *world,
+                        Vec3 a,
+                        Vec3 b,
+                        float radius,
+                        float floor_skin);
+
+bool collision_capsule_contact (const CollisionWorld *world,
+                                Vec3 a,
+                                Vec3 b,
+                                float radius,
+                                float floor_skin,
+                                Vec3 *normal);
+
 #endif

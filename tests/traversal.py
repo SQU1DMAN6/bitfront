@@ -137,30 +137,33 @@ def main(app, directory):
           state(shots, "moving-again")["speed"] > 1.2,
           "A grounded brace releases stance, jump and movement input")
 
-    slot = sequence("""
+    roof = sequence("""
+0 resize 800 450
 0 mouse -524 0
-2 key W down
-61 sample constrained
-65 key Space down
-66 key Space up
-73 sample held
-75 key W up
-78 key S down
-180 key S up
-211 sample freed
-212 quit
-""", "bank", 106)
-    log, shots = run(app, directory, "depression", slot, "--start", "4.25,-.436,-15.81", *rig)
-    held = state(shots, "held")
-    freed = state(shots, "freed")
-    check(held["state"] == "braced" and held["support"] == "constrained" and
-          int(held["contacts"]) >= 2 and float(held["load"]) > 0 and
-          "multiple -> constrained" in log and "Take-off" not in log,
-          "Opposed contacts carry load and suppress an unsupported jump in the bunker slot")
-    check(freed["support"] == "feet" and freed["feet"][0] > 5 and
+11 sample bank
+15 key W down
+49 sample apron
+85 sample roof
+133 sample far-apron
+155 key W up
+159 sample far-bank
+163 key S down
+307 key S up
+329 sample returned
+330 quit
+""", "roof", 165)
+    log, shots = run(app, directory, "bunker-roof", roof,
+                     "--start", "4.98,-.10,-15.81", *rig)
+    path = [state(shots, f"roof-{i:03d}") for i in range(165)]
+    check(all(shot["support"] == "feet" for shot in path) and
+          state(shots, "roof")["feet"][0] < 3 and
+          state(shots, "far-bank")["feet"][0] < .40 and
+          state(shots, "returned")["feet"][0] > 4.8 and
           "[state-invalid]" not in log and "Restoring player" not in log,
-          "The rig can leave the depression on the bank side without a reset")
-    video(directory, "bank", 106)
+          "The player walks across both southern roof panels and returns without getting wedged")
+    check(max(math.dist(a["feet"], b["feet"]) for a, b in zip(path, path[1:])) < .16,
+          "The roof-to-bank joins preserve continuous tracking")
+    video(directory, "roof", 165)
 
 
 if __name__ == "__main__":

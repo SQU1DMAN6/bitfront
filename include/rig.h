@@ -77,7 +77,7 @@ typedef struct
 {
     RigBody body[RIG_BODY_COUNT];
     RigFoot foot[2];
-    Vec3 centre_of_mass, root_force, eye;
+    Vec3 centre_of_mass, root_force, eye, support_origin;
     Vec3 hand_target, wrist, hand_point, hand_normal;
     VaultStyle vault_style;
     bool hand_contact;
@@ -115,6 +115,25 @@ void rig_update (Rig *rig,
                  const CollisionWorld *world,
                  RigIntent intent,
                  float dt);
+/* Low-pose collision queries test a translated pose without
+ * mutating the rig. The core query excludes the limbs,
+ * which remain constrained by rig_limit_low_pose.
+ */
+bool rig_low_blocked (const Rig *rig,
+                      const CollisionWorld *world,
+                      Vec3 support,
+                      Vec3 *normal);
+bool rig_low_core_blocked (const Rig *rig,
+                           const CollisionWorld *world,
+                           Vec3 support,
+                           Vec3 *normal);
+bool rig_low_sweep (const Rig *before,
+                    const Rig *rig,
+                    const CollisionWorld *world);
+bool rig_limit_low_pose (Rig *rig,
+                         const Rig *before,
+                         const CollisionWorld *world,
+                         float dt);
 Vec3 rig_motor (Rig *rig,
                 Vec3 velocity,
                 Vec3 intent,

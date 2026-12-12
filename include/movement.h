@@ -88,6 +88,7 @@ typedef struct
     PlayerSupport support;
     Vec3 approach_point, approach_direction;
     float approach_time;
+    float prone_clearance_time;
     float landing_time, impact, recovery_time, fall_side,
         fall_yaw, failed_vault_time, jump_time,
         blocked_time;

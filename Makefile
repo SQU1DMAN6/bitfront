@@ -7,8 +7,8 @@ CLANG_FORMAT ?= clang-format
 PYTHON ?= python3
 GDB ?= gdb
 EVIDENCE_DIR ?= evidence
-GRAPHICS_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-2/verification
-MOVEMENT_EVIDENCE ?= $(EVIDENCE_DIR)/movement-2/verification
+GRAPHICS_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-3/tests/graphics
+MOVEMENT_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-3/tests/movement
 MODE ?= release
 OUT := build/$(MODE)
 APP := $(OUT)/bitfront
@@ -46,6 +46,9 @@ test-movement: $(APP) $(OUT)/unit
 	@status=0; $(PYTHON) tests/traversal.py ./$(APP) "$(MOVEMENT_EVIDENCE)" \
 	  > "$(MOVEMENT_EVIDENCE)/test-results/traversal.txt" 2>&1 || status=$$?; \
 	  cat "$(MOVEMENT_EVIDENCE)/test-results/traversal.txt"; exit $$status
+	@status=0; $(PYTHON) tests/contacts.py ./$(APP) "$(MOVEMENT_EVIDENCE)/contacts" \
+	  > "$(MOVEMENT_EVIDENCE)/test-results/contacts.txt" 2>&1 || status=$$?; \
+	  cat "$(MOVEMENT_EVIDENCE)/test-results/contacts.txt"; exit $$status
 test-graphics: $(APP)
 	@mkdir -p "$(GRAPHICS_EVIDENCE)/test-results"
 	@status=0; $(PYTHON) tests/graphics.py ./$(APP) "$(GRAPHICS_EVIDENCE)" \

@@ -6,9 +6,18 @@ layout(location=3) in vec3 tint;
 layout(location=4) in vec4 tangent;
 out vec4 surface_tangent;
 uniform mat4 model, view_projection, light_projection;
+uniform mat3 normal_model;
+uniform float model_handedness;
 uniform int material;
+uniform vec3 eye;
+uniform vec2 scatter_fade;
+uniform sampler3D ambient_field;
+uniform bool indirect_enabled, vertex_indirect;
+uniform vec3 field_origin, field_inverse_extent;
 out vec3 world, surface_normal, vertex_tint, local, light_clip;
 out vec2 texture_uv, grain_uv;
+out float timber_end;
+out vec2 interpolated_probe;
 void main()
 {
     if (material == -1) {
@@ -18,26 +27,44 @@ void main()
         return;
     }
     world = (model * vec4(position,1.0)).xyz;
-    surface_normal = transpose(inverse(mat3(model))) * normal;
+    if (scatter_fade.y > 0.0) {
+        float end=scatter_fade.y-(material==4 ? scatter_fade.x*uv.x : 0.);
+        world.y -= (uv.y + .015) *
+                   smoothstep(.72*end, end, length(world.xz - eye.xz));
+    }
+    surface_normal = normal_model * normal;
+    if (indirect_enabled && vertex_indirect) {
+        vec3 p=(world+normalize(surface_normal)*.31-field_origin)*field_inverse_extent;
+        vec3 edge=min(p,1.-p);
+        float coverage=smoothstep(0.,.064,min(edge.x,min(edge.y,edge.z)));
+        interpolated_probe=mix(vec2(1.,.37),textureLod(ambient_field,p,0.).rg,coverage);
+    }
     mat3 transform = mat3(model);
     surface_tangent = vec4(transform * tangent.xyz,
-                           tangent.w * sign(determinant(transform)));
+                           tangent.w * model_handedness);
     texture_uv = uv;
     vertex_tint = tint;
     local = position;
     light_clip = (light_projection * vec4(world, 1.0)).xyz;
-    if (material == 2) {
+    timber_end = 0.0;
+    if (material == 2 || material == 3) {
         vec3 size = vec3(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));
         vec3 metres = position * size;
-        if (size.y > size.x && size.y > size.z) {
+        if (material == 2 && scatter_fade.y > 0.0) {
+            grain_uv = vec2(world.x*.27+world.z*.31, uv.x*.31+world.y*.21);
+        } else
+        if (material == 3) {
+            grain_uv = uv * vec2(size.x, 2.8 * max(size.y,size.z));
+        } else if (size.y > size.x && size.y > size.z) {
             grain_uv = vec2(abs(normal.x) > .5 ? metres.z : metres.x, metres.y);
         } else if (size.z > size.x) {
             grain_uv = vec2(abs(normal.x) > .5 ? metres.y : metres.x, metres.z);
         } else {
             grain_uv = vec2(abs(normal.y) > .5 ? metres.z : metres.y, metres.x);
         }
-        if (dot(abs(normal), step(max(size.x, max(size.y, size.z)), size)) > .5) {
-            grain_uv = uv * vec2(.37, .32);
+        if (material == 2 && scatter_fade.y == 0.0) {
+            timber_end = smoothstep(.35,.8,dot(abs(normal),step(max(size.x,max(size.y,size.z)),size)));
+            grain_uv = mix(grain_uv, uv * vec2(.37,.32), timber_end);
         }
         vec3 centre = model[3].xyz;
         grain_uv += fract(vec2(dot(centre, vec3(.19, .57, .43)),

@@ -2,7 +2,7 @@
 #define BF_RENDERER_H
 
 #include "camera.h"
-#include "scene.h"
+#include "collision.h"
 
 typedef struct Renderer Renderer;
 
@@ -16,6 +16,8 @@ typedef enum
     VIEW_DEPTH,
     VIEW_SHADOW,
     VIEW_AO,
+    VIEW_INDIRECT,
+    VIEW_DETAIL,
     VIEW_COUNT
 } RenderView;
 
@@ -32,15 +34,22 @@ typedef enum
 
 typedef struct
 {
+    float lens, vignette, grain, aberration, motion_blur;
+    bool enabled;
+} CameraOptics;
+
+typedef struct
+{
     Vec3 sun_direction, sun_colour, fog_colour;
     float sun_intensity, ambient, exposure, shadow_distance,
         shadow_bias;
     float ao_radius, ao_strength, fog_density, cloud_cover,
-        shadow_filter;
+        shadow_filter, anisotropy;
     int shadow_size;
     RenderView view;
+    CameraOptics optics;
     const char *maps[MAP_COUNT];
-    bool ao, profile, wait_for_gpu;
+    bool ao, indirect, scatter, profile, wait_for_gpu;
 } RenderConfig;
 
 void renderer_lighting (RenderConfig *config,
@@ -54,6 +63,7 @@ void renderer_profile (Renderer *renderer);
 /* Requires a current OpenGL 3.3 core context. Destroy
  * before the context. */
 Renderer *renderer_create (const Scene *scene,
+                           const CollisionWorld *world,
                            RenderConfig config);
 void renderer_destroy (Renderer *renderer);
 bool renderer_resize (Renderer *renderer,
@@ -62,7 +72,9 @@ bool renderer_resize (Renderer *renderer,
 bool renderer_draw (Renderer *renderer,
                     const Scene *scene,
                     CameraView view,
-                    bool diagnostic);
+                    float present_seconds,
+                    bool diagnostic,
+                    bool rig_view);
 bool renderer_capture (const Renderer *renderer,
                        const char *path);
 void renderer_size (const Renderer *renderer,

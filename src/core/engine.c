@@ -293,9 +293,12 @@ static bool loop (
                     return false;
                 }
             }
-            bool drawn = renderer_draw(
-                renderer, scene, display, sim->cube
-            );
+            bool drawn = renderer_draw(renderer,
+                                       scene,
+                                       display,
+                                       (float)seconds,
+                                       sim->cube,
+                                       sim->rig_view);
             scene->count = objects;
             if (!drawn)
             {
@@ -514,7 +517,8 @@ int engine_run (
            sim.optics.fov * 180 / BF_PI,
            sim.camera.current.yaw,
            sim.camera.current.pitch);
-    renderer = renderer_create(&scene, options.render);
+    renderer =
+        renderer_create(&scene, world, options.render);
     if (renderer == NULL)
     {
         bf_log("error", "Creating the renderer");

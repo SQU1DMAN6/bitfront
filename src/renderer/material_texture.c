@@ -67,10 +67,10 @@ static void texel (
     {
     case 0: /* Earth, compact soil and small mineral
                inclusions. */
-        relief = .14f * lo + .38f * mid + .35f * fine +
-                 .13f * fleck;
-        albedo = .47f * lo + .27f * relief + .17f * fine +
-                 .09f * fleck;
+        relief = .15f * lo + .31f * mid + .42f * fine +
+                 .12f * fleck;
+        albedo = .42f * lo + .39f * mid + .16f * fine +
+                 .03f * fleck;
         break;
     case 1: /* Longer cells follow the grain, fine fibres
                fill the pores. */
@@ -87,8 +87,10 @@ static void texel (
     case 2: /* Periodic alternating warp and weft for coarse
                fabric. */
     {
-        float warp = sinf(2 * BF_PI * 96 * u),
-              weft = sinf(2 * BF_PI * 96 * v);
+        float warp =
+                  sinf(2 * BF_PI * (96 * u + .10f * mid)),
+              weft =
+                  sinf(2 * BF_PI * (96 * v - .13f * mid));
         float weave = .5f + .25f * (warp + weft) *
                                 (.55f + .45f * warp * weft);
         relief = .70f * weave + .30f * fine;

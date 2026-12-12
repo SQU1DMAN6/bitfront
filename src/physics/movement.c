@@ -11,7 +11,7 @@ MoveConfig movement_defaults (
     return (MoveConfig){.stance = {{1.78f, 2.05f},
                                    {1.16f, 1.34f},
                                    {.53f, .68f}},
-                        .run_speed = 5.0f,
+                        .run_speed = 4.0f,
                         .acceleration = 13,
                         .braking = 17,
                         .air_control = 3,
@@ -142,6 +142,40 @@ static void change_state (
     }
 }
 
+static bool posture_room (
+    const Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    MoveInput input
+)
+{
+    if (collision_body(world,
+                       p->feet,
+                       config.radius,
+                       config.stance[LYING].height))
+    {
+        return false;
+    }
+    // Check the motor-driven transition as well as the
+    // final footprint when admitting a prone request.
+    Player trial = *p;
+    trial.posture = LYING;
+    trial.velocity = V3(0, 0, 0);
+    trial.impact = 0;
+    for (int tick = 0; tick < 72; tick++)
+    {
+        Player previous = trial;
+        player_update_rig(
+            &trial, world, config, input, 1.f / 120
+        );
+        if (rig_low_sweep(&previous.rig, &trial.rig, world))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void posture (
     Player *p,
     const CollisionWorld *world,
@@ -163,6 +197,23 @@ static void posture (
     {
         return;
     }
+    if ((!p->grounded && p->support.kind < SUPPORT_BODY) ||
+        (p->grounded && input.jump &&
+         p->posture == UPRIGHT))
+    {
+        bf_log("movement",
+               "Stance input ignored without contact");
+        return;
+    }
+    if (requested == LYING &&
+        !posture_room(p, world, config, input))
+    {
+        bf_log(
+            "collision",
+            "Prone transition blocked by limb clearance"
+        );
+        return;
+    }
     if (collision_body(world,
                        p->feet,
                        config.radius,
@@ -172,10 +223,41 @@ static void posture (
                "Posture blocked by body clearance");
         return;
     }
+    if (p->posture == LYING)
+    {
+        p->prone_clearance_time = .60f;
+    }
     p->posture = requested;
     bf_log("camera",
            "Posture clearance target=%.2f metres",
            config.stance[requested].height);
+}
+
+static bool uses_low_hitbox (
+    const Player *p
+)
+{
+    return p->posture == LYING ||
+           p->prone_clearance_time > 0;
+}
+
+static bool body_blocked (
+    const Player *p,
+    const CollisionWorld *world,
+    MoveConfig config,
+    Vec3 feet
+)
+{
+    return collision_body(
+               world,
+               feet,
+               config.radius,
+               config.stance[p->posture].height
+           ) ||
+           (uses_low_hitbox(p) &&
+            rig_low_core_blocked(
+                &p->rig, world, feet, NULL
+            ));
 }
 
 static Vec3 horizontal_candidate (
@@ -186,7 +268,8 @@ static Vec3 horizontal_candidate (
 )
 {
     Vec3 next = vadd(p->feet, delta);
-    if (!p->grounded && p->support.kind >= SUPPORT_BODY)
+    if (!p->grounded &&
+        p->support.kind == SUPPORT_CONSTRAINED)
     {
         /* Follow the supporting bank along the slot, rising
          * only by the local plane gradient over this tick's
@@ -203,20 +286,18 @@ static Vec3 horizontal_candidate (
         next.y += fminf(lift, 1.65f * vlength(delta));
     }
     float floor;
-    if (p->grounded && player_support(world,
-                                      next,
-                                      config.step_up,
-                                      config.ground_snap,
-                                      config.radius,
-                                      &floor))
+    float rise = p->grounded ? config.step_up : .055f;
+    if ((p->grounded || (p->support.kind >= SUPPORT_BODY &&
+                         !p->jump_active)) &&
+        player_support(world,
+                       next,
+                       rise,
+                       config.ground_snap,
+                       config.radius,
+                       &floor))
     {
         Vec3 supported = V3(next.x, floor, next.z);
-        if (!collision_body(
-                world,
-                supported,
-                config.radius,
-                config.stance[p->posture].height
-            ))
+        if (!body_blocked(p, world, config, supported))
         {
             next = supported;
         }
@@ -393,9 +474,7 @@ static void horizontal (
     {
         Vec3 next =
             horizontal_candidate(p, world, config, delta);
-        if (!collision_body(
-                world, next, config.radius, height
-            ))
+        if (!body_blocked(p, world, config, next))
         {
             p->feet = next;
             break;
@@ -410,9 +489,7 @@ static void horizontal (
             Vec3 trial = horizontal_candidate(
                 p, world, config, vscale(delta, mid)
             );
-            if (collision_body(
-                    world, trial, config.radius, height
-                ))
+            if (body_blocked(p, world, config, trial))
             {
                 hi = mid;
                 contact = trial;
@@ -434,6 +511,18 @@ static void horizontal (
                                normals,
                                sizeof(normals) /
                                    sizeof(normals[0]));
+        Vec3 limb;
+        if (uses_low_hitbox(p) &&
+            rig_low_core_blocked(
+                &p->rig, world, contact, &limb
+            ))
+        {
+            Vec3 lateral = vnormal(V3(limb.x, 0, limb.z));
+            if (vdot(lateral, delta) < -1e-6f && count < 8)
+            {
+                normals[count++] = lateral;
+            }
+        }
         blocked_contacts = count;
         if (count > 0)
         {
@@ -445,15 +534,14 @@ static void horizontal (
             break;
         }
         Vec3 separated = clear;
+        float skin = uses_low_hitbox(p) ? .0002f : .0015f;
         for (size_t i = 0; i < count; i++)
         {
             separated =
                 vadd(separated,
-                     vscale(normals[i], .0015f / count));
+                     vscale(normals[i], skin / count));
         }
-        if (!collision_body(
-                world, separated, config.radius, height
-            ))
+        if (!body_blocked(p, world, config, separated))
         {
             p->feet = separated;
         }
@@ -496,13 +584,18 @@ static void vertical (
         p->grounded ? config.ground_snap
                     : fmaxf(0, -p->velocity.y * dt) + .015f;
     float floor;
+    float height = config.stance[p->posture].height;
     if (p->velocity.y <= .05f &&
         player_support(world,
                        p->feet,
                        .038f,
                        down,
                        config.radius,
-                       &floor))
+                       &floor) &&
+        !body_blocked(p,
+                      world,
+                      config,
+                      V3(p->feet.x, floor, p->feet.z)))
     {
         if (!p->grounded && p->velocity.y < -1.1f)
         {
@@ -522,20 +615,6 @@ static void vertical (
         p->feet.y = floor;
         p->velocity.y = 0;
         p->grounded = true;
-        if (p->overlap_reported &&
-            collision_body(
-                world,
-                p->feet,
-                config.radius,
-                config.stance[p->posture].height
-            ))
-        {
-            /* A floor under an occupied hull does not
-             * provide clearance for ordinary locomotion or
-             * a jump. */
-            p->grounded = false;
-            resisted = true;
-        }
     }
     else
     {
@@ -543,10 +622,7 @@ static void vertical (
         p->velocity.y -= config.gravity * dt;
         Vec3 next =
             vadd(p->feet, V3(0, p->velocity.y * dt, 0));
-        float height = config.stance[p->posture].height;
-        if (collision_body(
-                world, next, config.radius, height
-            ))
+        if (body_blocked(p, world, config, next))
         {
             /* A steep face can obstruct the fall without
              * qualifying as walkable support. */
@@ -554,9 +630,7 @@ static void vertical (
             for (int i = 0; i < 8; i++)
             {
                 Vec3 middle = vmix(clear, next, .5f);
-                if (collision_body(
-                        world, middle, config.radius, height
-                    ))
+                if (body_blocked(p, world, config, middle))
                 {
                     next = middle;
                 }
@@ -565,9 +639,63 @@ static void vertical (
                     clear = middle;
                 }
             }
-            next = clear;
-            resisted = p->velocity.y < 0;
-            p->velocity.y = 0;
+            bool slid = false;
+            if (p->velocity.y < 0 &&
+                !opposed_support(&p->support))
+            {
+                SurfaceContact contacts[8];
+                size_t count =
+                    collision_manifold(world,
+                                       next,
+                                       config.radius,
+                                       height,
+                                       contacts,
+                                       8);
+                Vec3 limb;
+                if (count < 8 && uses_low_hitbox(p) &&
+                    rig_low_core_blocked(
+                        &p->rig, world, next, &limb
+                    ))
+                {
+                    contacts[count++].normal = limb;
+                }
+                // Project the remaining fall onto a steep
+                // face and test the result against all
+                // neighbouring faces before accepting it.
+                for (size_t i = 0; i < count; i++)
+                {
+                    Vec3 normal = contacts[i].normal;
+                    if (normal.y > .045f && normal.y < .64f)
+                    {
+                        Vec3 fall =
+                            V3(0,
+                               p->velocity.y * dt -
+                                   (clear.y - p->feet.y),
+                               0);
+                        Vec3 slide = vsub(
+                            fall,
+                            vscale(normal,
+                                   vdot(fall, normal))
+                        );
+                        Vec3 trial = vadd(clear, slide);
+                        if (trial.y < clear.y &&
+                            !body_blocked(
+                                p, world, config, trial
+                            ))
+                        {
+                            next = trial;
+                            slid = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!slid)
+            {
+                next = clear;
+                resisted = p->velocity.y < 0;
+                p->velocity.y = 0;
+            }
         }
         else if (p->velocity.y < 0 &&
                  limbs_bear_weight(p,
@@ -1094,6 +1222,23 @@ void player_update (
     SupportKind prior = p->support.kind;
     Vec3 previous_feet = p->feet;
     move_pelvis(p, world, config, input, dt);
+    if (uses_low_hitbox(p) && !p->vaulting)
+    {
+        Rig before = p->rig;
+        player_update_rig(p, world, config, input, dt);
+        bool joint_contact =
+            rig_limit_low_pose(&p->rig, &before, world, dt);
+        if (!joint_contact)
+        {
+            p->prone_clearance_time =
+                fmaxf(0, p->prone_clearance_time - dt);
+        }
+    }
+    else
+    {
+        player_update_rig(p, world, config, input, dt);
+        p->prone_clearance_time = 0;
+    }
     if (p->grounded)
     {
         p->support = (PlayerSupport){
@@ -1143,6 +1288,5 @@ void player_update (
         p->blocked_time = 0;
         p->contact_reported = false;
     }
-    player_update_rig(p, world, config, input, dt);
     validate_state(p);
 }
