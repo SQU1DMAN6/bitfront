@@ -63,6 +63,7 @@ void mesh_destroy (
 {
     free(mesh->vertices);
     free(mesh->indices);
+    free(mesh->skin);
     *mesh = (Mesh){0};
 }
 

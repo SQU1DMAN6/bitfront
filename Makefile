@@ -8,6 +8,7 @@ PYTHON ?= python3
 GDB ?= gdb
 EVIDENCE_DIR ?= evidence
 GRAPHICS_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-3/tests/graphics
+FOUNDATION_EVIDENCE ?= $(EVIDENCE_DIR)/gameplay-foundation-1
 MOVEMENT_EVIDENCE ?= $(EVIDENCE_DIR)/graphics-3/tests/movement
 MODE ?= release
 OUT := build/$(MODE)
@@ -27,7 +28,7 @@ HEADERS := $(wildcard include/*.h) $(shell find src -name '*.h' | sort)
 TEST_OBJECTS = $(filter $(OUT)/math/% $(OUT)/geometry/% $(OUT)/world/% $(OUT)/physics/% $(OUT)/camera/% $(OUT)/character/% $(OUT)/core/log.o,$(OBJECTS))
 
 # Public targets
-.PHONY: all build run debug test test-graphics test-movement clean help check-deps check-format
+.PHONY: all build run debug test test-graphics test-movement test-foundation clean help check-deps check-format
 all: build
 build: $(APP)
 run: $(APP)
@@ -54,17 +55,21 @@ test-graphics: $(APP)
 	@status=0; $(PYTHON) tests/graphics.py ./$(APP) "$(GRAPHICS_EVIDENCE)" \
 	  > "$(GRAPHICS_EVIDENCE)/test-results/graphics.txt" 2>&1 || status=$$?; \
 	  cat "$(GRAPHICS_EVIDENCE)/test-results/graphics.txt"; exit $$status
+test-foundation: $(APP) $(OUT)/unit
+	./$(OUT)/unit
+	$(PYTHON) tests/foundation.py ./$(APP) "$(FOUNDATION_EVIDENCE)"
 check-format:
 	$(CLANG_FORMAT) --dry-run --Werror $(SOURCES) $(HEADERS) $(wildcard tests/*.c)
 clean:
 	rm -rf build
 help:
 	@printf '%s\n' 'make build        Build the release executable' \
-	  'make run          Walk the trench (ARGS="--scene cube" for diagnostics)' \
+	  'make run          Explore the battlefield (ARGS="--scene trench" for the original map)' \
 	  'make debug        Build and launch the debug executable in GDB' \
 	  'make test         Run unit and input-driven tests, retaining evidence' \
 	  'make test-movement Run the traversal and gameplay replays' \
 	  'make test-graphics Run the graphics and asset replays' \
+	  'make test-foundation Run the battlefield and character input replays' \
 	  'make check-format Check C formatting' \
 	  'make clean        Remove build outputs' \
 	  'make help         Show targets'

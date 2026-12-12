@@ -93,8 +93,9 @@ void camera_look (
                1.49f);
     if (fabsf(camera->target_yaw) > 2 * BF_PI)
     {
-        float turn =
-            copysignf(2 * BF_PI, camera->target_yaw);
+        float turns =
+            truncf(camera->target_yaw / (2 * BF_PI));
+        float turn = turns * 2 * BF_PI;
         camera->target_yaw -= turn;
         camera->current.yaw -= turn;
         camera->previous.yaw -= turn;
@@ -118,4 +119,107 @@ CameraView camera_present (
         .pitch = mixf(a.pitch, b.pitch, alpha),
         .roll = mixf(a.roll, b.roll, alpha),
         .fov = b.fov};
+}
+
+void camera_free_look (
+    Camera *camera,
+    CameraConfig config,
+    bool held,
+    float x,
+    float y,
+    float dt
+)
+{
+    camera->free_look = held;
+    if (held)
+    {
+        float limit = camera->third_person ? BF_PI : 1.78f;
+        camera->free_yaw =
+            clampf(camera->free_yaw +
+                       x * config.sensitivity,
+                   -limit,
+                   limit);
+        camera->free_pitch =
+            clampf(camera->free_pitch -
+                       y * config.sensitivity,
+                   -1.28f,
+                   1.28f);
+    }
+    else
+    {
+        float decay = expf(-13 * dt);
+        camera->free_yaw *= decay;
+        camera->free_pitch *= decay;
+    }
+}
+
+CameraView camera_display (
+    const Camera *camera,
+    CameraView view,
+    const CollisionWorld *world
+)
+{
+    if (!camera->third_person)
+    {
+        return view;
+    }
+
+    view.pitch = clampf(view.pitch - .14f, -1.46f, 1.46f);
+    view.roll *= .21f;
+    Vec3 pivot = vsub(view.eye, V3(0, .27f, 0));
+    RayHit floor;
+    if (collision_ground(world, view.eye, .67f, &floor))
+    {
+        pivot.y = fmaxf(pivot.y, floor.point.y + .16f);
+    }
+    Vec3 forward = camera_forward(view.yaw, view.pitch);
+    Vec3 right = vnormal(vcross(forward, V3(0, 1, 0)));
+    Vec3 boom =
+        vadd(vscale(forward, -2.85f), vscale(right, .28f));
+    float reach = 1;
+    const float radius = .095f;
+    if (collision_capsule(
+            world, pivot, pivot, radius, -INFINITY
+        ))
+    {
+        /* A lean or recovery can bring the head next to a
+           wall. Re-anchor the boom over the physical
+           pelvis. */
+        pivot.x = camera->body_origin.x;
+        pivot.z = camera->body_origin.z;
+    }
+    if (collision_capsule(world,
+                          pivot,
+                          vadd(pivot, boom),
+                          radius,
+                          -INFINITY))
+    {
+        float clear = 0;
+        for (unsigned i = 0; i < 9; i++)
+        {
+            float mid = (clear + reach) * .5f;
+            if (collision_capsule(world,
+                                  pivot,
+                                  vadd(pivot,
+                                       vscale(boom, mid)),
+                                  radius,
+                                  -INFINITY))
+            {
+                reach = mid;
+            }
+            else
+            {
+                clear = mid;
+            }
+        }
+        reach = fmaxf(0, clear - .015f);
+        if (reach < .08f)
+        {
+            /* The head remains a safe camera anchor in
+             * confined spaces. */
+            return view;
+        }
+    }
+    view.eye = vadd(pivot, vscale(boom, reach));
+    return view;
 }

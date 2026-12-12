@@ -4,21 +4,23 @@ in vec2 texture_uv, grain_uv;
 in float timber_end;
 in vec2 interpolated_probe;
 uniform int material;
-uniform vec3 eye, base_colour, view_forward, view_right, view_up;
+uniform vec3 eye, view_forward, view_right, view_up;
+flat in vec3 draw_colour;
 uniform vec2 sky_scale;
-uniform bool diagnostic, earth_cut;
+uniform bool diagnostic, earth_cut, contact_active;
+uniform vec3 character_contact[3];
 out vec4 pixel;
 uniform vec3 sun, sun_colour;
 uniform float sun_power, ambient_power, shadow_bias;
 uniform int render_view;
-uniform vec4 surfaces[8];
+uniform vec4 surfaces[13];
 uniform sampler2D concrete_normal, albedo_map, normal_map, rough_map, metal_map, ao_map, height_map;
 uniform int map_mask;
 in vec4 surface_tangent;
 uniform sampler2DArray material_atlas;
 uniform sampler2DShadow sun_depth;
 uniform vec3 haze;
-uniform float fog_density, cloud_cover, shadow_filter;
+uniform float fog_density, cloud_cover, shadow_filter, local_shadow_distance;
 uniform sampler3D ambient_field;
 uniform bool indirect_enabled, vertex_indirect;
 uniform vec3 field_origin, field_inverse_extent;
@@ -121,8 +123,12 @@ vec2 earth_grains(vec3 n, vec2 broad)
     return grains;
 }
 
-float sunlight(vec3 n)
+float sunlight(vec3 n, float view_distance)
 {
+    float nearby = local_shadow_distance <= 0. ? 1. :
+                   1. - smoothstep(.72*local_shadow_distance,
+                                   local_shadow_distance, length(world.xz-eye.xz));
+    if (nearby <= 0.) return 1.;
     vec3 uvz = light_clip * .5 + .5;
     float texel = 1.0 / float(textureSize(sun_depth, 0).x);
     if (any(lessThan(uvz, vec3(0))) || any(greaterThan(uvz, vec3(1)))) {
@@ -131,14 +137,21 @@ float sunlight(vec3 n)
     uvz.z -= shadow_bias * mix(1.45, .33, max(dot(n, sun), 0.0));
     vec2 delta = texel * shadow_filter * vec2(.86, 1.22);
     if (material == 4) {
-        return texture(sun_depth,uvz);
+        return mix(1.,texture(sun_depth,uvz),nearby);
+    }
+    vec3 edge = min(uvz,1.0-uvz);
+    float margin = smoothstep(0.,.021,min(edge.x,min(edge.y,edge.z)));
+    if (local_shadow_distance > 0. && view_distance >= 22.) {
+        return mix(1.,texture(sun_depth,uvz),nearby*margin);
     }
     float pcf = .25 * (texture(sun_depth, uvz + vec3(delta, 0.0)) +
                   texture(sun_depth, uvz - vec3(delta, 0.0)) +
                   texture(sun_depth, uvz + vec3(-delta.y, delta.x, 0.0)) +
                   texture(sun_depth, uvz + vec3(delta.y, -delta.x, 0.0)));
-    vec3 edge = min(uvz,1.0-uvz);
-    return mix(1.,pcf,smoothstep(0.,.021,min(edge.x,min(edge.y,edge.z))));
+    if (local_shadow_distance > 0. && view_distance > 17.) {
+        pcf = mix(pcf,texture(sun_depth,uvz),smoothstep(17.,22.,view_distance));
+    }
+    return mix(1.,pcf,nearby*margin);
 }
 
 void main()
@@ -171,7 +184,7 @@ void main()
     }
 
     vec3 n = normalize(surface_normal);
-    vec3 tint = base_colour * vertex_tint;
+    vec3 tint = draw_colour * vertex_tint;
     vec4 surface = surfaces[material];
     vec2 detail = vec2(.5);
     float roughness = surface.x, metallic = surface.y, ao = surface.z;
@@ -212,9 +225,17 @@ void main()
         detail=texture(material_atlas,vec3(soil_uv*.53+broad*.12,0)).rg;
         float grains=smoothstep(.32,.73,detail.r);
         float compacted=smoothstep(.35,.68,stain*.67+detail.r*.33);
-        float wet=material==6 ? smoothstep(.37,.77,stain*.71+detail.g*.29)*
+        float wet=material==6 || local_shadow_distance > 0. ? smoothstep(.37,.77,stain*.71+detail.g*.29)*
                                  smoothstep(.72,.98,n.y)*(1.-smoothstep(.03,.88,world.y))
                               : .12*stain*max(n.y,0.);
+        if (local_shadow_distance > 0.) {
+            float rut = smoothstep(.03,.42,abs(abs(world.x+6.)-.61));
+            float trench_floor = (1.-smoothstep(-1.52,-1.14,world.y))*smoothstep(.54,.88,n.y);
+            wet *= max(.28+.53*trench_floor, .61*(1.-rut));
+            vec2 fine = texture(material_atlas,vec3(plane*1.66,4)).rg;
+            detail = mix(detail,fine,.34);
+            tint *= mix(vec3(.83,.89,.95),vec3(1.08,1.07,1.02),fine.r);
+        }
         tint*=mix(vec3(.83,.77,.70),vec3(1.13,1.07,1.01),grains);
         tint*=mix(vec3(1.08,1.04,.98),vec3(.85,.84,.82),compacted);
         tint*=mix(vec3(1),vec3(.70,.71,.72),wet);
@@ -252,6 +273,30 @@ void main()
         float damp=stain*(.52+.48*streak);
         tint*=mix(vec3(.94,.93,.89),vec3(.70,.67,.58),damp);
         roughness=surface.x-.17*damp+.07*detail.r;
+        relief_detail=detail.g;
+    } else if (material >= 8) {
+        vec2 fabric=texture_uv*vec2(9.,14.);
+        if (material == 8 || material == 9) {
+            detail=texture(material_atlas,vec3(fabric,2)).rg;
+        } else {
+            float contrast=material == 11 ? .24 : .57;
+            detail=mix(vec2(.5),texture(material_atlas,vec3(fabric*.65,4)).rg,contrast);
+        }
+        if (material == 8) {
+            vec2 p=texture_uv*vec2(2.,2.55);
+            float macro=texture(material_atlas,vec3(p,0)).r;
+            float shape=texture(material_atlas,vec3(p*2.2,4)).g;
+            float mask=macro*.73+shape*.27;
+            vec3 field=mix(vec3(.35,.35,.23),vec3(.55,.50,.35),smoothstep(.41,.46,mask));
+            field=mix(field,vec3(.24,.26,.18),smoothstep(.58,.61,mask));
+            field=mix(field,vec3(.64,.57,.41),smoothstep(.68,.72,mask));
+            tint*=field;
+        }
+        if (material == 12) {
+            float wear=smoothstep(.51,.75,detail.g);
+            tint=mix(tint,tint*vec3(1.45,1.48,1.5),wear*.48);
+            roughness=mix(roughness,.33,wear);
+        }
         relief_detail=detail.g;
     } else {
         detail=texture(material_atlas,vec3(plane*1.17,4)).rg;
@@ -293,7 +338,7 @@ void main()
     vec3 ambient = hemisphere(bump)*transport.x +
                    vec3(.105,.074,.047)*transport.y*(.70-.27*bump.y);
     float nl = max(dot(bump,sun), 0.0);
-    float shadow = material == 0 ? 1.0 : sunlight(n);
+    float shadow = material == 0 ? 1.0 : sunlight(n,view_distance);
     vec3 direct, indirect;
     if (material == 4) {
         // Matte, broad vegetation light response, with a small
@@ -322,7 +367,20 @@ void main()
     }
     if (render_view == 8) { pixel = vec4(indirect, 0); return; }
     float air_height = mix(1.10,.66,smoothstep(-1.8,9.,(eye.y+world.y)*.5));
-    float fog = material == 0 ? 0.0 : 1.0-exp(-view_distance*fog_density*air_height);
+    if (contact_active && (material == 1 || material == 2 || material == 5) &&
+        n.y > .50 && distance(world.xz,character_contact[2].xz)<.91) {
+        float contact = 0.;
+        for(int i=0;i<3;i++) {
+            vec3 point=character_contact[i];
+            float radius=(i==2?.48:.27)+.14*point.y;
+            float footprint=length(world.xz-point.xz)/radius;
+            float strength=(1.-smoothstep(.07,i==2?.65:.32,point.y))*.46;
+            contact=max(contact,strength*(1.-smoothstep(.12,1.,footprint)));
+        }
+        direct*=1.-contact*.76;
+        indirect*=1.-contact;
+    }
+    float fog = material == 0 ? 0.0 : 1.0-exp(-view_distance*fog_density*air_height*(local_shadow_distance > 0. ? .63 : 1.));
     vec3 lit = mix(direct+indirect,clear_air(-v.y),fog);
     float ambient_fraction = clamp((1.-fog)*dot(indirect,vec3(.2126,.7152,.0722)) /
                                    max(dot(lit,vec3(.2126,.7152,.0722)),.001), 0.0,1.0);

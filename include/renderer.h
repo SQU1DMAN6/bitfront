@@ -2,6 +2,7 @@
 #define BF_RENDERER_H
 
 #include "camera.h"
+#include "character.h"
 #include "collision.h"
 
 typedef struct Renderer Renderer;
@@ -74,7 +75,8 @@ bool renderer_draw (Renderer *renderer,
                     CameraView view,
                     float present_seconds,
                     bool diagnostic,
-                    bool rig_view);
+                    bool rig_view,
+                    const CharacterPose *character);
 bool renderer_capture (const Renderer *renderer,
                        const char *path);
 void renderer_size (const Renderer *renderer,

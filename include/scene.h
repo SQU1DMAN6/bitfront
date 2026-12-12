@@ -13,6 +13,11 @@ typedef enum
     MAT_STONE,
     MAT_MUD,
     MAT_METAL,
+    MAT_UNIFORM,
+    MAT_WEBBING,
+    MAT_POLYMER,
+    MAT_SKIN,
+    MAT_COATED_METAL,
     MAT_COUNT
 } Material;
 
@@ -31,6 +36,7 @@ typedef struct
     Object *objects;
     size_t count, capacity;
     Vec3 spawn;
+    bool battlefield;
 } Scene;
 
 /* Constructors own CPU geometry until scene_destroy. */

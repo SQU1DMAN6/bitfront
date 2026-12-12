@@ -17,16 +17,24 @@
 
 typedef struct
 {
-    GLuint vao, vertices, indices;
+    GLuint vao, vertices, indices, skin;
     GLsizei count;
     Bounds bounds;
 } GpuMesh;
+
+typedef struct
+{
+    Mat4 model;
+    Vec3 colour;
+    unsigned material, mesh, blades;
+} Instance;
 
 struct Renderer
 {
     GLuint program, post, sky, materials, shadow;
     GLuint shadow_sampler, raw_sampler;
-    GLuint optical_sampler;
+    GLuint optical_sampler, instances;
+    Instance *visible_objects;
     MaterialTextures maps;
     IndirectField indirect;
     RenderConfig config;
@@ -38,7 +46,8 @@ struct Renderer
     GLint model, normal_model, model_handedness,
         view_projection, material, eye, colour, diagnostic;
     GLint forward, right, up, sky_scale, view_mode;
-    GLint scatter_fade, vertex_indirect, earth_cut;
+    GLint scatter_fade, vertex_indirect, earth_cut, skinned,
+        bones, instanced, contact, contact_active;
     GLint post_view, post_ao, post_scale;
     GLint post_camera, post_turn, post_travel;
     CameraView previous_view;
@@ -253,6 +262,29 @@ static bool upload (
                               sizeof(Vertex),
                               (const void *)offsets[i]);
     }
+    if (mesh->skin)
+    {
+        glGenBuffers(1, &gpu->skin);
+        glBindBuffer(GL_ARRAY_BUFFER, gpu->skin);
+        glBufferData(GL_ARRAY_BUFFER,
+                     (GLsizeiptr)(mesh->vertex_count *
+                                  sizeof(SkinWeight)),
+                     mesh->skin,
+                     GL_STATIC_DRAW);
+        glEnableVertexAttribArray(5);
+        glVertexAttribIPointer(
+            5, 2, GL_UNSIGNED_BYTE, sizeof(SkinWeight), NULL
+        );
+        glEnableVertexAttribArray(6);
+        glVertexAttribPointer(
+            6,
+            1,
+            GL_FLOAT,
+            GL_FALSE,
+            sizeof(SkinWeight),
+            (const void *)offsetof(SkinWeight, blend)
+        );
+    }
     gpu->count = (GLsizei)mesh->index_count;
     GLenum error = glGetError();
     if (error != GL_NO_ERROR)
@@ -269,13 +301,37 @@ static bool upload (
     return true;
 }
 
+static bool scatter_mesh (
+    MeshKind kind
+)
+{
+    return kind >= MESH_SCATTER && kind < MESH_SCATTER_END;
+}
+
+static bool battlefield_tile (
+    MeshKind kind
+)
+{
+    return kind >= MESH_BATTLEFIELD_TILE &&
+           kind < MESH_BATTLEFIELD_TILE_END;
+}
+
+static bool hidden_mesh (
+    const Scene *scene, MeshKind kind
+)
+{
+    return scene->battlefield && kind == MESH_TERRAIN;
+}
+
 static bool bake_shadows (
     Renderer *r, const Scene *scene
 )
 {
     Uint64 start = SDL_GetTicksNS();
     const int size = r->config.shadow_size;
-    const float radius = r->config.shadow_distance,
+    const float radius = scene->battlefield
+                             ? 130.f
+                             : r->config.shadow_distance,
                 near = 4, far = 2 * radius + 62;
     Vec3 direction = r->light_direction;
     Mat4 light_view =
@@ -408,7 +464,10 @@ static bool bake_shadows (
             const Object *object = &scene->objects[i];
             MeshKind kind =
                 scene_render_mesh(scene, object);
-            if (kind >= MESH_SCATTER && !r->config.scatter)
+            if (hidden_mesh(scene, kind) ||
+                (scatter_mesh(kind) &&
+                 !r->config.scatter) ||
+                (scene->battlefield && kind == MESH_GRASS))
             {
                 continue;
             }
@@ -575,11 +634,46 @@ Renderer *renderer_create (
     r->sky_scale =
         glGetUniformLocation(r->program, "sky_scale");
     glGenVertexArrays(1, &r->sky);
+    r->skinned =
+        glGetUniformLocation(r->program, "skinned");
+    r->bones = glGetUniformLocation(r->program, "bones[0]");
+    r->instanced =
+        glGetUniformLocation(r->program, "instanced");
+    if (scene->battlefield)
+    {
+        r->visible_objects =
+            malloc(scene->count *
+                   sizeof *r->visible_objects);
+        if (!r->visible_objects)
+        {
+            renderer_destroy(r);
+            return NULL;
+        }
+        glGenBuffers(1, &r->instances);
+    }
+    r->contact =
+        glGetUniformLocation(r->program,
+                             "character_contact[0]");
+    r->contact_active =
+        glGetUniformLocation(r->program, "contact_active");
+    _Static_assert(
+        CHARACTER_BONES == 16,
+        "Character uniform palette must match the shader"
+    );
     bool used[MESH_COUNT] = {[MESH_CUBE] = true};
+    for (MeshKind kind = MESH_CHARACTER; kind < MESH_COUNT;
+         kind++)
+    {
+        used[kind] = scene->meshes[kind].index_count > 0;
+    }
     for (size_t i = 0; i < scene->count; i++)
     {
-        used[scene_render_mesh(scene, &scene->objects[i])] =
-            true;
+        MeshKind kind =
+            scene_render_mesh(scene, &scene->objects[i]);
+        if (!hidden_mesh(scene, kind))
+        {
+            used[kind] = true;
+        }
     }
     size_t mesh_bytes = 0;
     for (size_t i = 0; i < MESH_COUNT; i++)
@@ -621,7 +715,8 @@ Renderer *renderer_create (
         material_filter(r, config.anisotropy);
         if (config.indirect)
         {
-            r->indirect = indirect_create(world);
+            r->indirect =
+                indirect_create(world, scene->battlefield);
             if (!r->indirect.texture)
             {
                 bf_log("warning",
@@ -710,6 +805,11 @@ Renderer *renderer_create (
     glUniform1f(glGetUniformLocation(r->program,
                                      "ambient_power"),
                 config.ambient);
+    glUniform1f(
+        glGetUniformLocation(r->program,
+                             "local_shadow_distance"),
+        scene->battlefield ? config.shadow_distance : 0
+    );
     glUniform1f(glGetUniformLocation(r->program,
                                      "shadow_bias"),
                 config.shadow_bias);
@@ -840,9 +940,12 @@ void renderer_destroy (
     {
         glDeleteBuffers(1, &r->meshes[i].indices);
         glDeleteBuffers(1, &r->meshes[i].vertices);
+        glDeleteBuffers(1, &r->meshes[i].skin);
         glDeleteVertexArrays(1, &r->meshes[i].vao);
     }
     glDeleteVertexArrays(1, &r->sky);
+    glDeleteBuffers(1, &r->instances);
+    free(r->visible_objects);
     glDeleteProgram(r->program);
     glDeleteProgram(r->post);
     free(r);
@@ -994,13 +1097,184 @@ static bool optical_motion (
     return moving;
 }
 
+static int instance_order (
+    const void *a, const void *b
+)
+{
+    const Instance *first = a, *second = b;
+    if (first->mesh != second->mesh)
+    {
+        return (int)first->mesh - (int)second->mesh;
+    }
+    if (first->material != second->material)
+    {
+        return (int)first->material - (int)second->material;
+    }
+    return (int)first->blades - (int)second->blades;
+}
+
+static void draw_instances (
+    Renderer *r, const Scene *scene, Mat4 vp, Vec3 eye
+)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < scene->count; i++)
+    {
+        const Object *object = &scene->objects[i];
+        MeshKind kind = scene_render_mesh(scene, object);
+        if (battlefield_tile(kind) ||
+            hidden_mesh(scene, kind))
+        {
+            continue;
+        }
+        Vec3 centre = mat_point(object->model, V3(0, 0, 0));
+        float distance2 =
+            vdot(vsub(centre, eye), vsub(centre, eye));
+        bool grass = kind == MESH_GRASS;
+        if ((grass &&
+             (!r->config.scatter || distance2 > 33 * 33)) ||
+            (!grass && object->mesh == MESH_WORN_STONE &&
+             distance2 > 45 * 45) ||
+            !visible(r->meshes[kind].bounds,
+                     mat_mul(vp, object->model)))
+        {
+            r->profile.culled++;
+            continue;
+        }
+        if (object->mesh == MESH_CUBE &&
+            distance2 > 38 * 38)
+        {
+            kind = MESH_CUBE;
+        }
+        r->visible_objects[count++] =
+            (Instance){object->model,
+                       object->colour,
+                       object->material,
+                       kind,
+                       grass ? (distance2 < 8 * 8     ? 24
+                                : distance2 < 16 * 16 ? 12
+                                                      : 5)
+                             : 0};
+    }
+    if (count == 0)
+    {
+        return;
+    }
+    qsort(r->visible_objects,
+          count,
+          sizeof *r->visible_objects,
+          instance_order);
+    glBindBuffer(GL_ARRAY_BUFFER, r->instances);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)(count * sizeof(Instance)),
+                 r->visible_objects,
+                 GL_STREAM_DRAW);
+    glUniform1i(r->instanced, 1);
+    glUniform1i(r->vertex_indirect, 0);
+    glUniform1i(r->earth_cut, 0);
+    glUniform2f(r->scatter_fade, 0, 0);
+    for (size_t start = 0; start < count;)
+    {
+        const Instance *instance =
+            &r->visible_objects[start];
+        const GpuMesh *mesh = &r->meshes[instance->mesh];
+        size_t end = start + 1;
+        while (end < count &&
+               instance_order(instance,
+                              &r->visible_objects[end]) ==
+                   0)
+        {
+            end++;
+        }
+        glBindVertexArray(mesh->vao);
+        size_t offset = start * sizeof(Instance);
+        for (unsigned col = 0; col < 4; col++)
+        {
+            GLuint attribute = 7 + col;
+            glEnableVertexAttribArray(attribute);
+            glVertexAttribPointer(
+                attribute,
+                4,
+                GL_FLOAT,
+                GL_FALSE,
+                sizeof(Instance),
+                (const void *)(offset +
+                               col * 4 * sizeof(float))
+            );
+            glVertexAttribDivisor(attribute, 1);
+        }
+        glEnableVertexAttribArray(11);
+        glVertexAttribPointer(
+            11,
+            3,
+            GL_FLOAT,
+            GL_FALSE,
+            sizeof(Instance),
+            (const void *)(offset +
+                           offsetof(Instance, colour))
+        );
+        glVertexAttribDivisor(11, 1);
+        glUniform1i(r->material, instance->material);
+        GLsizei indices =
+            instance->blades ? mesh->count / GRASS_BLADES *
+                                   (GLsizei)instance->blades
+                             : mesh->count;
+        glDrawElementsInstanced(GL_TRIANGLES,
+                                indices,
+                                GL_UNSIGNED_INT,
+                                NULL,
+                                (GLsizei)(end - start));
+        r->profile.draws++;
+        start = end;
+    }
+    glUniform1i(r->instanced, 0);
+}
+
+static void draw_character (
+    Renderer *r, const CharacterPose *pose
+)
+{
+    glUniformMatrix4fv(
+        r->bones, CHARACTER_BONES, GL_FALSE, pose->bone[0].m
+    );
+    glUniform2f(r->scatter_fade, 0, 0);
+    glUniform1i(r->vertex_indirect, 0);
+    glUniform1i(r->earth_cut, 0);
+    uniform_vec(r->colour, V3(1, 1, 1));
+    object_transform(r, mat_identity());
+    glUniform1i(r->skinned, 1);
+    for (MeshKind kind = MESH_CHARACTER; kind < MESH_COUNT;
+         kind++)
+    {
+        if (pose->first_person &&
+            kind < MESH_PROP_POLYMER &&
+            kind != MESH_SLEEVES && kind != MESH_GLOVES)
+        {
+            continue;
+        }
+        if (kind == MESH_PROP_POLYMER)
+        {
+            object_transform(r, pose->prop);
+            glUniform1i(r->skinned, 0);
+        }
+        const GpuMesh *mesh = &r->meshes[kind];
+        glUniform1i(r->material, character_material(kind));
+        glBindVertexArray(mesh->vao);
+        glDrawElements(
+            GL_TRIANGLES, mesh->count, GL_UNSIGNED_INT, NULL
+        );
+        r->profile.draws++;
+    }
+}
+
 bool renderer_draw (
     Renderer *r,
     const Scene *scene,
     CameraView view,
     float present_seconds,
     bool diagnostic,
-    bool rig_view
+    bool rig_view,
+    const CharacterPose *character
 )
 {
     int width = r->frame.width, height = r->frame.height;
@@ -1009,7 +1283,10 @@ bool renderer_draw (
     Vec3 up = camera_up(view);
     Vec3 right = vcross(forward, up);
     Mat4 projection =
-        mat_perspective(view.fov, aspect, .055f, 160);
+        mat_perspective(view.fov,
+                        aspect,
+                        .055f,
+                        scene->battlefield ? 245 : 160);
     Mat4 vp = mat_mul(projection,
                       mat_view(view.eye, forward, up));
     Uint64 started = SDL_GetTicksNS();
@@ -1041,16 +1318,56 @@ bool renderer_draw (
     glUniformMatrix4fv(
         r->view_projection, 1, GL_FALSE, vp.m
     );
+    bool shade_contact =
+        character != NULL && !character->first_person;
+    glUniform1i(r->contact_active, shade_contact);
+    if (shade_contact)
+    {
+        glUniform3fv(r->contact,
+                     3,
+                     &character->contact[0].x);
+    }
     glUniform1i(r->diagnostic, diagnostic);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
+    /* Opaque hands and skin populate depth before the
+       terrain and sky shade the rest of the frame. */
+    if (character != NULL)
+    {
+        if (character->first_person)
+        {
+            Mat4 projection_viewmodel = projection;
+            projection_viewmodel.m[0] *= .88f;
+            projection_viewmodel.m[5] *= .88f;
+            Mat4 vm =
+                mat_mul(projection_viewmodel,
+                        mat_view(view.eye, forward, up));
+            glUniformMatrix4fv(
+                r->view_projection, 1, GL_FALSE, vm.m
+            );
+        }
+        draw_character(r, character);
+        if (character->first_person)
+        {
+            glUniformMatrix4fv(
+                r->view_projection, 1, GL_FALSE, vp.m
+            );
+        }
+    }
+    if (scene->battlefield && !rig_view)
+    {
+        draw_instances(r, scene, vp, view.eye);
+    }
     GLuint vao = 0;
     int material = -1;
     float fade_distance = 0;
     bool vertex_probe = false, cut_earth = false;
     /* The large ground and sky surfaces fill depth left by
      * nearer props. */
-    for (unsigned pass = 0; pass < 2; pass++)
+    for (unsigned pass =
+             scene->battlefield && !rig_view ? 1 : 0;
+         pass < 2;
+         pass++)
     {
         for (size_t i = 0; i < scene->count; i++)
         {
@@ -1058,17 +1375,21 @@ bool renderer_draw (
             MeshKind kind =
                 scene_render_mesh(scene, object);
             bool terrain = kind == MESH_TERRAIN ||
+                           battlefield_tile(kind) ||
                            (kind >= MESH_BANK_DISPLAY &&
                             kind < MESH_SCATTER) ||
                            kind == MESH_PLANE;
             if (terrain != (pass == 1) ||
-                (kind >= MESH_SCATTER &&
+                hidden_mesh(scene, kind) ||
+                ((scatter_mesh(kind) ||
+                  (scene->battlefield &&
+                   kind == MESH_GRASS)) &&
                  !r->config.scatter))
             {
                 continue;
             }
             const GpuMesh *mesh = &r->meshes[kind];
-            float fade = kind < MESH_SCATTER ? 0
+            float fade = !scatter_mesh(kind) ? 0
                          : object->material == MAT_FOLIAGE
                              ? 22
                              : 17;
@@ -1113,16 +1434,22 @@ bool renderer_draw (
                 fade_distance = fade;
             }
             bool probe = kind == MESH_TERRAIN ||
+                         battlefield_tile(kind) ||
                          (kind >= MESH_BANK_DISPLAY &&
                           kind < MESH_SCATTER) ||
-                         kind >= MESH_SCATTER;
+                         scatter_mesh(kind);
             if (probe != vertex_probe || vao == 0)
             {
                 glUniform1i(r->vertex_indirect, probe);
                 vertex_probe = probe;
             }
-            bool cut = kind >= MESH_TRENCH_DISPLAY &&
-                       kind < MESH_SCATTER;
+            float tile_z = .5f * (mesh->bounds.min.z +
+                                  mesh->bounds.max.z);
+            bool cut =
+                (kind >= MESH_TRENCH_DISPLAY &&
+                 kind < MESH_SCATTER) ||
+                (battlefield_tile(kind) &&
+                 fabsf(tile_z) > 62 && fabsf(tile_z) < 91);
             if (cut != cut_earth || vao == 0)
             {
                 glUniform1i(r->earth_cut, cut);

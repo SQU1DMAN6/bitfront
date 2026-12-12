@@ -384,6 +384,8 @@ def png(path):
 
 
 def run(app, evidence, name, script, *arguments):
+    if "--scene" not in arguments:
+        arguments = ("--scene", "trench", *arguments)
     environment = os.environ.copy()
     environment.setdefault("SDL_VIDEO_DRIVER", "offscreen")
     if environment["SDL_VIDEO_DRIVER"] == "offscreen":

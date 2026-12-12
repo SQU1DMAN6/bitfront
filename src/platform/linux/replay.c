@@ -203,6 +203,20 @@ static bool action (
         strcpy(sample, r->first);
         return true;
     }
+    else if (strcmp(r->action, "focus") == 0 &&
+             r->words == 3)
+    {
+        if (strcmp(r->first, "lost") &&
+            strcmp(r->first, "gained"))
+        {
+            return false;
+        }
+        event.window = (SDL_WindowEvent){
+            .type = strcmp(r->first, "lost") == 0
+                        ? SDL_EVENT_WINDOW_FOCUS_LOST
+                        : SDL_EVENT_WINDOW_FOCUS_GAINED,
+            .windowID = id};
+    }
     else if (strcmp(r->action, "quit") == 0 &&
              r->words == 2)
     {

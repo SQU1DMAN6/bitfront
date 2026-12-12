@@ -1063,6 +1063,19 @@ static void move_pelvis (
                              p->grounded,
                              dt);
     }
+    /* A rapid change in facing can relabel inherited
+       forward momentum as backwards speed. */
+    if (magnitude > .001f && p->grounded && !p->jump_active)
+    {
+        float backward = -vdot(velocity, front);
+        float limit = config.stance[p->posture].speed;
+        if (backward > limit)
+        {
+            velocity =
+                vadd(velocity,
+                     vscale(front, backward - limit));
+        }
+    }
     p->velocity.x = velocity.x;
     p->velocity.z = velocity.z;
     horizontal(
@@ -1104,7 +1117,9 @@ static void move_pelvis (
     }
     else if (hypotf(p->velocity.x, p->velocity.z) > .10f)
     {
-        state = running ? RUNNING : WALKING;
+        state = running && vdot(p->velocity, front) > .01f
+                    ? RUNNING
+                    : WALKING;
     }
     change_state(p, state);
 }
@@ -1219,6 +1234,9 @@ void player_update (
     float dt
 )
 {
+    /* The forward coefficient is the projection onto the
+       character's facing vector. */
+    input.run = input.run && input.forward > .001f;
     SupportKind prior = p->support.kind;
     Vec3 previous_feet = p->feet;
     move_pelvis(p, world, config, input, dt);

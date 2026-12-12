@@ -1,10 +1,13 @@
+#include "../include/battlefield.h"
 #include "../include/camera.h"
+#include "../include/character.h"
 #include "../include/movement.h"
 #include "../src/world/terrain.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void check (
     bool passed, const char *description
@@ -1594,6 +1597,150 @@ static void prone_clearance (
     scene_destroy(&scene);
 }
 
+static void gameplay_foundation (
+    void
+)
+{
+    Scene a = {0}, b = {0};
+    check(scene_battlefield(&a) && scene_battlefield(&b),
+          "Build the continuous battlefield twice");
+    bool same = a.count == b.count;
+    for (size_t i = 0; same && i < a.count; i++)
+    {
+        const Object *x = &a.objects[i], *y = &b.objects[i];
+        same = x->mesh == y->mesh &&
+               x->material == y->material &&
+               x->solid == y->solid &&
+               !memcmp(x->model.m,
+                       y->model.m,
+                       sizeof x->model.m) &&
+               !memcmp(&x->colour,
+                       &y->colour,
+                       sizeof x->colour);
+    }
+    check(same,
+          "Seeded battlefield placement is deterministic");
+    scene_destroy(&b);
+    CollisionWorld *world = collision_create(&a);
+    check(world != NULL, "Index battlefield collision");
+    RayHit south, north, depot, depot_wall;
+    check(
+        collision_ground(world, V3(-6, 0, 75), 3, &south) &&
+            collision_ground(
+                world, V3(-6, 0, -75), 3, &north
+            ) &&
+            close_to(
+                vlength(vsub(south.point, north.point)), 150
+            ) &&
+            south.point.y < -1.5f && north.point.y < -1.5f,
+        "Principal trench floors are exactly 150 metres "
+        "apart"
+    );
+    check(collision_ground(world, V3(5, 1, 0), 2, &depot) &&
+              close_to(depot.point.y, .35f) &&
+              collision_ray(world,
+                            V3(5, 1, -1),
+                            V3(1, 0, 0),
+                            7,
+                            &depot_wall) &&
+              depot_wall.point.x > 10,
+          "Central depot has a raised floor and a solid "
+          "exterior wall");
+    MoveConfig config = movement_defaults();
+    Player player;
+    check(
+        player_init(&player, world, config, a.spawn),
+        "Spawn the articulated player at the south position"
+    );
+    bool stable = true;
+    for (unsigned i = 0; i < 4500; i++)
+    {
+        player_update(&player,
+                      world,
+                      config,
+                      (MoveInput){.forward = 1,
+                                  .run = true},
+                      1.f / 120);
+        stable &= player.grounded && !player.blocked;
+    }
+    check(stable && player.feet.z < -74.4f &&
+              player.feet.z > -76,
+          "The continuous south ramp, yard and north ramp "
+          "support a full-speed crossing");
+
+    Player crater;
+    Vec3 lip = V3(5, battlefield_height(5, 50), 50);
+    check(player_init(&crater, world, config, lip),
+          "Spawn at the shoulder of an intervening crater");
+    float bottom = crater.feet.y;
+    bool supported = true;
+    for (unsigned i = 0; i < 900; i++)
+    {
+        player_update(&crater,
+                      world,
+                      config,
+                      (MoveInput){.forward = 1},
+                      1.f / 120);
+        bottom = fminf(bottom, crater.feet.y);
+        supported &= crater.grounded && !crater.blocked;
+    }
+    check(supported && lip.y - bottom > .7f &&
+              crater.feet.y - bottom > .65f,
+          "Walking enters and leaves the crater on "
+          "continuous support");
+
+    check(
+        character_meshes(&a),
+        "Build bind-space character meshes and shared prop"
+    );
+    size_t blended = 0;
+    for (MeshKind k = MESH_CHARACTER; k < MESH_PROP_POLYMER;
+         k++)
+    {
+        const Mesh *m = &a.meshes[k];
+        for (size_t i = 0; i < m->vertex_count; i++)
+        {
+            SkinWeight w = m->skin[i];
+            if (w.bone[0] >= CHARACTER_BONES ||
+                w.bone[1] >= CHARACTER_BONES ||
+                w.blend < 0 || w.blend > 1)
+            {
+                check(false,
+                      "Skin weights normalise and "
+                      "reference palette bones");
+            }
+            blended += w.bone[0] != w.bone[1] &&
+                       w.blend > 0 && w.blend < 1;
+        }
+    }
+    check(blended > 260,
+          "Smooth weights span the elbow, knee, chest and "
+          "neck rings");
+    CameraView eye = {.eye = player.rig.eye,
+                      .fov = camera_defaults().fov};
+    CharacterPose pose = character_pose(
+        &player.rig, &player, 1, eye, false, world
+    );
+    Vec3 bind[CHARACTER_BONES];
+    character_bind(bind);
+    check(vlength(
+              vsub(mat_point(pose.bone[HEAD], bind[HEAD]),
+                   player.rig.body[HEAD].joint)
+          ) < .001f &&
+              vlength(
+                  vsub(mat_point(pose.bone[LEFT_SHIN],
+                                 bind[LEFT_SHIN]),
+                       player.rig.body[LEFT_SHIN].joint)
+              ) < .001f,
+          "World character skin maps bind joints to the "
+          "physical rig");
+    check(pose.grip_error[0] < .008f &&
+              pose.grip_error[1] < .008f,
+          "Both gloves meet their carried prop sockets");
+    collision_destroy(world);
+    scene_destroy(&a);
+}
+
 int main (
     void
 )
@@ -1617,5 +1764,6 @@ int main (
     trench_display();
     steep_contact();
     prone_clearance();
+    gameplay_foundation();
     return EXIT_SUCCESS;
 }

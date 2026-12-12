@@ -25,7 +25,7 @@ enum
         TWIG_SIDES * 6
 };
 _Static_assert(
-    GRID * GRID * TYPES == MESH_COUNT - MESH_SCATTER,
+    GRID * GRID * TYPES == MESH_SCATTER_END - MESH_SCATTER,
     "Scatter mesh range must match the tile grid"
 );
 

@@ -17,16 +17,22 @@ enum
 };
 
 IndirectField indirect_create (
-    const CollisionWorld *world
+    const CollisionWorld *world, bool battlefield
 )
 {
     if (world == NULL)
     {
         return (IndirectField){0};
     }
-    const float step = .85f, level = .56f, radius = 5.5f;
-    const Vec3 first = V3(-20.4f, -2.9f, -20.4f);
-    const size_t bytes = SIDE * SIDE * LEVELS * 2;
+    const float step = battlefield ? 2 : .85f, level = .56f,
+                radius = 5.5f;
+    const Vec3 first = battlefield
+                           ? V3(-56, -2.9f, -104)
+                           : V3(-20.4f, -2.9f, -20.4f);
+    const int width = battlefield ? 57 : SIDE,
+              depth = battlefield ? 105 : SIDE;
+    const int levels = battlefield ? 17 : LEVELS;
+    const size_t bytes = (size_t)width * depth * levels * 2;
     uint8_t *values = malloc(bytes);
     if (values == NULL)
     {
@@ -48,11 +54,11 @@ IndirectField indirect_create (
         total += weights[i];
     }
     size_t at = 0;
-    for (int z = 0; z < SIDE; z++)
+    for (int z = 0; z < depth; z++)
     {
-        for (int y = 0; y < LEVELS; y++)
+        for (int y = 0; y < levels; y++)
         {
-            for (int x = 0; x < SIDE; x++)
+            for (int x = 0; x < width; x++)
             {
                 Vec3 p =
                     vadd(first,
@@ -97,18 +103,18 @@ IndirectField indirect_create (
         .origin =
             vsub(first,
                  V3(step * .5f, level * .5f, step * .5f)),
-        .inverse_extent = V3(1 / (SIDE * step),
-                             1 / (LEVELS * level),
-                             1 / (SIDE * step))};
+        .inverse_extent = V3(1 / (width * step),
+                             1 / (levels * level),
+                             1 / (depth * step))};
     glGenTextures(1, &field.texture);
     glBindTexture(GL_TEXTURE_3D, field.texture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage3D(GL_TEXTURE_3D,
                  0,
                  GL_RG8,
-                 SIDE,
-                 LEVELS,
-                 SIDE,
+                 width,
+                 levels,
+                 depth,
                  0,
                  GL_RG,
                  GL_UNSIGNED_BYTE,
@@ -139,9 +145,9 @@ IndirectField indirect_create (
         bf_log("resource",
                "Indirect field %dx%dx%d "
                "estimated_bytes=%zu bake_ms=%.3f",
-               SIDE,
-               LEVELS,
-               SIDE,
+               width,
+               levels,
+               depth,
                bytes,
                (SDL_GetTicksNS() - started) * 1e-6);
     }

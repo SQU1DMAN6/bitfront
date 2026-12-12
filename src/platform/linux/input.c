@@ -35,6 +35,9 @@ static void key_event (
     case SDL_SCANCODE_V:
         input->vault = true;
         break;
+    case SDL_SCANCODE_F6:
+        input->camera_mode = true;
+        break;
     case SDL_SCANCODE_F3:
         input->debug = true;
         break;
@@ -55,6 +58,14 @@ static void key_event (
     }
 }
 
+bool input_alt (
+    const Input *input
+)
+{
+    return input->held[SDL_SCANCODE_LALT] ||
+           input->held[SDL_SCANCODE_RALT];
+}
+
 void input_collect (
     Input *input, SDL_Window *window, bool replay
 )
@@ -71,25 +82,44 @@ void input_collect (
             break;
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
-            if (event.key.windowID == id)
+            if (event.key.windowID == id &&
+                (!input->unfocused ||
+                 event.type == SDL_EVENT_KEY_UP))
             {
                 key_event(input, event.key);
             }
             break;
         case SDL_EVENT_MOUSE_MOTION:
             if (event.motion.windowID == id &&
+                !input->unfocused &&
                 (replay ||
                  SDL_GetWindowRelativeMouseMode(window)))
             {
-                input->mouse_x += event.motion.xrel;
-                input->mouse_y += event.motion.yrel;
+                if (input_alt(input))
+                {
+                    input->free_x += event.motion.xrel;
+                    input->free_y += event.motion.yrel;
+                }
+                else
+                {
+                    input->mouse_x += event.motion.xrel;
+                    input->mouse_y += event.motion.yrel;
+                }
             }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-            if (!replay)
+            if (event.window.windowID == id)
             {
+                input->unfocused = true;
+                input->camera_mode = false;
                 memset(input->held, 0, sizeof(input->held));
                 input_consume(input);
+            }
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (event.window.windowID == id)
+            {
+                input->unfocused = false;
             }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -115,5 +145,6 @@ void input_consume (
 {
     input->crouch = input->prone = input->vault =
         input->jump = input->query = false;
-    input->mouse_x = input->mouse_y = 0;
+    input->mouse_x = input->mouse_y = input->free_x =
+        input->free_y = 0;
 }

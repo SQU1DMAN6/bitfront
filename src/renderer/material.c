@@ -275,6 +275,11 @@ const Surface *material_presets (
         [MAT_STONE] = {.91f, 0, .96f, .005f},
         [MAT_MUD] = {.52f, 0, .93f, .016f},
         [MAT_METAL] = {.44f, .95f, .96f, .002f},
+        [MAT_UNIFORM] = {.92f, 0, .93f, .0021f},
+        [MAT_WEBBING] = {.88f, 0, .91f, .0017f},
+        [MAT_POLYMER] = {.73f, 0, .96f, .0011f},
+        [MAT_SKIN] = {.68f, 0, .98f, .0006f},
+        [MAT_COATED_METAL] = {.49f, .44f, .96f, .0008f},
     };
     return presets;
 }

@@ -18,7 +18,14 @@ typedef struct
 
 typedef struct
 {
+    uint8_t bone[2];
+    float blend;
+} SkinWeight;
+
+typedef struct
+{
     Vertex *vertices;
+    SkinWeight *skin;
     uint32_t *indices;
     size_t vertex_count, index_count;
 } Mesh;
@@ -41,7 +48,21 @@ typedef enum
     MESH_DISTANT_BANK = MESH_BANK_DISPLAY + 16,
     MESH_TRENCH_DISPLAY,
     MESH_SCATTER = MESH_TRENCH_DISPLAY + 25,
-    MESH_COUNT = MESH_SCATTER + 48
+    MESH_SCATTER_END = MESH_SCATTER + 48,
+    MESH_BATTLEFIELD_TILE = MESH_SCATTER_END,
+    MESH_BATTLEFIELD_TILE_END = MESH_BATTLEFIELD_TILE + 91,
+    MESH_TREE = MESH_BATTLEFIELD_TILE_END,
+    MESH_CHARACTER,
+    MESH_UNIFORM = MESH_CHARACTER,
+    MESH_SLEEVES,
+    MESH_WEBBING,
+    MESH_BODY_KIT,
+    MESH_FLESH,
+    MESH_GLOVES,
+    MESH_PATCH,
+    MESH_PROP_POLYMER,
+    MESH_PROP_METAL,
+    MESH_COUNT
 } MeshKind;
 
 /* The grass index buffer is ordered in complete, spatially

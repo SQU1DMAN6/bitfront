@@ -22,6 +22,8 @@ typedef struct
     Vec3 body_origin;
     bool tracking;
     float target_yaw, target_pitch;
+    float free_yaw, free_pitch;
+    bool free_look, third_person;
 } Camera;
 
 /* Angles are in radians. Mouse input is relative and
@@ -34,6 +36,15 @@ void camera_look (Camera *camera,
                   CameraConfig config,
                   float x,
                   float y);
+void camera_free_look (Camera *camera,
+                       CameraConfig config,
+                       bool held,
+                       float x,
+                       float y,
+                       float dt);
+CameraView camera_display (const Camera *camera,
+                           CameraView view,
+                           const CollisionWorld *world);
 void camera_update (Camera *camera,
                     CameraConfig config,
                     const Rig *rig,

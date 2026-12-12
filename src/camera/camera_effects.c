@@ -44,9 +44,12 @@ void camera_update (
                     vcross(rig_right, rig_forward)));
     /* A collision-constrained head pose must not lock
      * camera aim. */
-    Quat look = quat_angles(camera->target_pitch,
-                            -camera->target_yaw,
-                            rig_roll);
+    float pitch =
+        clampf(camera->target_pitch + camera->free_pitch,
+               -1.49f,
+               1.49f);
+    float yaw_goal = camera->target_yaw + camera->free_yaw;
+    Quat look = quat_angles(pitch, -yaw_goal, rig_roll);
     camera->head =
         quat_blend(camera->head,
                    look,
@@ -81,9 +84,8 @@ void camera_update (
                   -.018f,
                   .018f));
     Vec3 rotation =
-        V3((view->pitch - camera->target_pitch) * .15f,
-           remainderf(view->yaw - camera->target_yaw,
-                      2 * BF_PI) *
+        V3((view->pitch - pitch) * .15f,
+           remainderf(view->yaw - yaw_goal, 2 * BF_PI) *
                .13f,
            0);
     view->attachment_offset =

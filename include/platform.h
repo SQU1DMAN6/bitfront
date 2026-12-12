@@ -20,8 +20,9 @@ typedef struct
 {
     bool held[SDL_SCANCODE_COUNT];
     bool crouch, prone, vault, jump, query, capture, quit,
-        debug, render_view, render_ao;
-    float mouse_x, mouse_y;
+        debug, render_view, render_ao, camera_mode,
+        unfocused;
+    float mouse_x, mouse_y, free_x, free_y;
 } Input;
 
 /* Collect held controls and retain action edges until the
@@ -29,6 +30,7 @@ typedef struct
 void input_collect (Input *input,
                     SDL_Window *window,
                     bool replay);
+bool input_alt (const Input *input);
 void input_consume (Input *input);
 
 #endif

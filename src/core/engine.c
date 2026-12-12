@@ -1,4 +1,5 @@
 #include "../../include/engine.h"
+#include "../../include/battlefield.h"
 #include "../../include/log.h"
 #include "../../include/movement.h"
 #include "../../include/platform.h"
@@ -39,6 +40,12 @@ static void update (
         return;
     }
     Camera *camera = &sim->camera;
+    camera_free_look(camera,
+                     sim->optics,
+                     input_alt(input),
+                     input->free_x,
+                     input->free_y,
+                     dt);
     Player *p = &sim->player;
     camera_look(
         camera, sim->optics, input->mouse_x, input->mouse_y
@@ -72,7 +79,8 @@ static void update (
     if (input->query)
     {
         RayHit hit;
-        CameraView view = camera->current;
+        CameraView view =
+            camera_display(camera, camera->current, world);
         if (collision_ray(world,
                           view.eye,
                           camera_forward(view.yaw,
@@ -156,6 +164,16 @@ static bool capture (
     if (!sim->cube)
     {
         rig_debug_sample(&p->rig, name);
+        bf_log("camera-sample",
+               "%s character_yaw=%.5f character_pitch=%.5f "
+               "alt=%d third=%d boom=%.4f",
+               name,
+               sim->camera.target_yaw,
+               sim->camera.target_pitch,
+               sim->camera.free_look,
+               sim->camera.third_person,
+               vlength(vsub(view.eye,
+                            sim->camera.current.eye)));
     }
     return renderer_capture(renderer, path);
 }
@@ -202,6 +220,16 @@ static bool loop (
                    sim->rig_layers);
         }
         input.debug = false;
+        if (input.camera_mode && !sim->cube)
+        {
+            sim->camera.third_person =
+                !sim->camera.third_person;
+            bf_log("camera",
+                   "View=%s",
+                   sim->camera.third_person ? "third"
+                                            : "first");
+        }
+        input.camera_mode = false;
         if (input.render_view)
         {
             renderer_cycle_view(renderer);
@@ -248,6 +276,11 @@ static bool loop (
         float alpha = (float)(accumulator / STEP);
         CameraView view =
             camera_present(&sim->camera, alpha);
+        if (!sim->cube)
+        {
+            view =
+                camera_display(&sim->camera, view, world);
+        }
         if (sim->cube)
         {
             float angle =
@@ -293,12 +326,31 @@ static bool loop (
                     return false;
                 }
             }
+            CharacterPose pose;
+            const CharacterPose *character = NULL;
+            if (scene->meshes[MESH_UNIFORM].index_count &&
+                !sim->rig_view)
+            {
+                bool first =
+                    !sim->camera.third_person ||
+                    vlength(vsub(display.eye,
+                                 sim->camera.current.eye)) <
+                        .42f;
+                pose = character_pose(&sim->previous_rig,
+                                      &sim->player,
+                                      alpha,
+                                      display,
+                                      first,
+                                      world);
+                character = &pose;
+            }
             bool drawn = renderer_draw(renderer,
                                        scene,
                                        display,
                                        (float)seconds,
                                        sim->cube,
-                                       sim->rig_view);
+                                       sim->rig_view,
+                                       character);
             scene->count = objects;
             if (!drawn)
             {
@@ -314,6 +366,17 @@ static bool loop (
                 );
             }
             input.capture = false;
+            if (sample[0] != '\0' && character)
+            {
+                bf_log("character-sample",
+                       "%s view=%s left_socket_error=%.4f "
+                       "right_socket_error=%.4f",
+                       sample,
+                       character->first_person ? "first"
+                                               : "third",
+                       character->grip_error[0],
+                       character->grip_error[1]);
+            }
             if (sample[0] != '\0' &&
                 !capture(renderer,
                          sim,
@@ -391,13 +454,17 @@ static bool loop (
     }
     if (steady)
     {
-        unsigned samples = 0, p50 = 0, p99 = 0;
+        unsigned samples = 0, p50 = 0, p95 = 0, p99 = 0;
         for (unsigned i = 0; i <= 2000; i++)
         {
             samples += durations[i];
             if (!p50 && samples >= (steady + 1) / 2)
             {
                 p50 = i + 1;
+            }
+            if (!p95 && samples >= steady - steady / 20)
+            {
+                p95 = i + 1;
             }
             if (samples >= steady - steady / 100)
             {
@@ -407,11 +474,13 @@ static bool loop (
         }
         bf_log("timing",
                "Throughput_fps=%.2f p50_ms<=%.1f "
-               "p99_ms<=%.1f one_percent_low_estimate=%.2f",
+               "p99_ms<=%.1f one_percent_low_estimate=%.2f "
+               "p95_ms<=%.1f",
                steady * 1e9 / steady_total,
                p50 * .1,
                p99 * .1,
-               10000.0 / p99);
+               10000.0 / p99,
+               p95 * .1);
     }
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage) == 0)
@@ -453,9 +522,11 @@ int engine_run (
     bf_log("engine",
            "FtR BitFront scene=%s simulation=120 Hz",
            options.weathered ? "weathered"
-           : options.cube ? "cube"
-                          : (options.benchmark ? "benchmark"
-                                               : "trench"));
+           : options.cube
+               ? "cube"
+               : (options.benchmark ? "benchmark"
+                  : options.trench  ? "trench"
+                                    : "battlefield"));
     if (options.replay_path != NULL)
     {
         replay = replay_open(options.replay_path);
@@ -475,7 +546,9 @@ int engine_run (
               : (options.weathered ? scene_weathered(&scene)
                  : options.benchmark
                      ? scene_benchmark(&scene)
-                     : scene_trench(&scene))))
+                 : options.trench
+                     ? scene_trench(&scene)
+                     : scene_battlefield(&scene))))
     {
         bf_log("error", "Creating scene geometry");
         goto done;
@@ -510,6 +583,15 @@ int engine_run (
                     sim.optics,
                     sim.player.rig.eye);
         sim.previous_rig = sim.player.rig;
+    }
+    bool character =
+        !options.cube &&
+        (options.character > 0 ||
+         (options.character == 0 && scene.battlefield));
+    if (character && !character_meshes(&scene))
+    {
+        bf_log("error", "Creating character geometry");
+        goto done;
     }
     bf_log("camera",
            "Vertical FOV=%.1f degrees initial_yaw=%.2f "

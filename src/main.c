@@ -13,14 +13,15 @@ static void usage (
 {
     fputs(
         "Usage: bitfront [--scene "
-        "trench|cube|benchmark|weathered] "
+        "battlefield|trench|cube|benchmark|weathered] "
         "[--fov "
         "DEGREES] [--sensitivity RADIANS_PER_PIXEL]\n"
         "                [--replay FILE --capture-dir "
         "DIRECTORY] [--start X,Y,Z]\n"
         "\nWASD move | Shift run | C crouch | Z prone | "
         "Space jump | V vault\n"
-        "Mouse look | Q/E lean | F query | F3 rig view | "
+        "Mouse look | Alt free-look | F6 camera | Q/E lean "
+        "| F query | F3 rig | "
         "F4 render view | F5 SSAO | F12 "
         "screenshot | Esc exit\n"
         "--debug-rig all or a list of "
@@ -28,6 +29,7 @@ static void usage (
         "--view "
         "final|albedo|normals|roughness|metallic|depth|"
         "shadow|ao|indirect|detail\n"
+        "--character on|off (default on in battlefield)\n"
         "--profile on|off|sync --ssao on|off --ao-radius M "
         "--ao-strength VALUE\n"
         "--indirect on|off --scatter on|off --anisotropy "
@@ -269,11 +271,13 @@ int main (
         }
         const char *value = argv[++i];
         if (strcmp(argument, "--scene") == 0 &&
-            (strcmp(value, "trench") == 0 ||
+            (strcmp(value, "battlefield") == 0 ||
+             strcmp(value, "trench") == 0 ||
              strcmp(value, "cube") == 0 ||
              strcmp(value, "benchmark") == 0 ||
              strcmp(value, "weathered") == 0))
         {
+            options.trench = strcmp(value, "trench") == 0;
             options.weathered =
                 strcmp(value, "weathered") == 0;
             options.cube = strcmp(value, "cube") == 0;
@@ -319,6 +323,13 @@ int main (
                                   &options.rig_layers))
         {
             continue;
+        }
+        else if (strcmp(argument, "--character") == 0 &&
+                 (!strcmp(value, "on") ||
+                  !strcmp(value, "off")))
+        {
+            options.character =
+                !strcmp(value, "on") ? 1 : -1;
         }
         else if (strcmp(argument, "--replay") == 0)
         {
